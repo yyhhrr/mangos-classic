@@ -378,7 +378,7 @@ struct boss_yaujAI : public boss_silithidRoyaltyAI
                 if (!dispel)
                     break;
 
-                uint32 mask = GetDispellMask(dispel->EffectMiscValue[EFFECT_INDEX_0]);
+                uint32 mask = GetDispelEffectMask(dispel, EFFECT_INDEX_0);
                 for (Creature* target : GetLivingRoyalty())
                 {
                     auto const& auras = target->GetSpellAuraHolderMap();

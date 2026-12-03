@@ -108,7 +108,9 @@ void WorldSession::HandleMoveWorldportAckOpcode()
                        " (map:%u, x:%f, y:%f, z:%f) Trying to port him to his previous place..",
                        GetPlayer()->GetGuidStr().c_str(), loc.mapid, loc.coord_x, loc.coord_y, loc.coord_z);
 
-            // without the id of a battleground that is gone, the player cannot be sent back onto a battleground map
+            // without the id of a battleground that is gone, the player cannot be sent back onto a battleground map; the
+            // queue slot of its invitation is freed, as at a leave
+            GetPlayer()->RemoveBattleGroundQueueIdForInstance(GetPlayer()->GetBattleGroundId());
             GetPlayer()->SetBattleGroundId(0, BATTLEGROUND_TYPE_NONE);
             GetPlayer()->SetBGTeam(TEAM_NONE);
 
@@ -218,6 +220,7 @@ void WorldSession::HandleMoveWorldportAckOpcode()
             if (!mEntry->IsBattleGround())
             {
                 // We're not in BG
+                player->RemoveBattleGroundQueueIdForInstance(player->GetBattleGroundId());
                 player->SetBattleGroundId(0, BATTLEGROUND_TYPE_NONE);
                 // reset destination bg team
                 player->SetBGTeam(TEAM_NONE);
@@ -303,81 +306,71 @@ void WorldSession::HandleMoveTeleportAckOpcode(WorldPacket& recv_data)
     DEBUG_LOG("Guid: %s", guid.GetString().c_str());
     DEBUG_LOG("Counter %u, time %u", counter, time / IN_MILLISECONDS);
 
-    Unit* mover = _player->GetMover();
-    Player* plMover = mover->GetTypeId() == TYPEID_PLAYER ? (Player*)mover : nullptr;
-
-    if (!plMover || !plMover->IsBeingTeleportedNear())
+    // the client acknowledges the teleport of its player whatever unit it moves
+    if (!_player->IsBeingTeleportedNear())
         return;
 
-    if (guid != plMover->GetObjectGuid())
+    if (guid != _player->GetObjectGuid())
         return;
 
     m_anticheat->OrderAck(recv_data.GetOpcode(), counter);
 
-    plMover->SetSemaphoreTeleportNear(false);
+    _player->SetSemaphoreTeleportNear(false);
 
     // the position is the destination since the order, the zone still the one before the teleport
-    uint32 old_zone = plMover->GetCachedZoneId();
+    uint32 old_zone = _player->GetCachedZoneId();
 
-    WorldLocation const& dest = plMover->GetTeleportDest();
+    WorldLocation const& dest = _player->GetTeleportDest();
 
 #ifdef ENABLE_PLAYERBOTS
     // interrupt moving for bot if any
-    if (plMover->GetPlayerbotAI() && !plMover->GetMotionMaster()->empty())
+    if (_player->GetPlayerbotAI() && !_player->GetMotionMaster()->empty())
     {
-        if (MovementGenerator* movgen = plMover->GetMotionMaster()->top())
-            movgen->Interrupt(*plMover);
+        if (MovementGenerator* movgen = _player->GetMotionMaster()->top())
+            movgen->Interrupt(*_player);
     }
 #endif
 
-    plMover->SetDelayedZoneUpdate(false, 0);
+    _player->SetDelayedZoneUpdate(false, 0);
 
-    plMover->SetPosition(dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation, true);
+    _player->SetPosition(dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation, true);
 
 #ifdef ENABLE_PLAYERBOTS
-    plMover->m_movementInfo.ChangePosition(dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation);
+    _player->m_movementInfo.ChangePosition(dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation);
 #endif
 
-    plMover->SetFallInformation(0, dest.coord_z);
+    _player->SetFallInformation(0, dest.coord_z);
 
     GenericTransport* currentTransport = nullptr;
-    if (plMover->m_teleportTransport)
-        currentTransport = plMover->GetMap()->GetTransport(plMover->m_teleportTransport);
+    if (_player->m_teleportTransport)
+        currentTransport = _player->GetMap()->GetTransport(_player->m_teleportTransport);
     if (currentTransport)
-        currentTransport->AddPassenger(plMover);
-    plMover->m_teleportTransport = ObjectGuid();
+        currentTransport->AddPassenger(_player);
+    _player->m_teleportTransport = ObjectGuid();
 
     uint32 newzone, newarea;
-    plMover->GetZoneAndAreaId(newzone, newarea);
+    _player->GetZoneAndAreaId(newzone, newarea);
 
-#ifdef ENABLE_PLAYERBOTS
-    // new zone
-    if (old_zone != newzone)
-        plMover->UpdateZone(newzone, newarea);
-
-    // honorless target
-    if (plMover->pvpInfo.inPvPEnforcedArea)
-        plMover->CastSpell(plMover, 2479, TRIGGERED_OLD_TRIGGERED);
-
-    // reset moving for bot if any
-    if (plMover->GetPlayerbotAI() && !plMover->GetMotionMaster()->empty())
-    {
-        if (MovementGenerator* movgen = plMover->GetMotionMaster()->top())
-            movgen->Reset(*plMover);
-    }
-
-    // send MSG_MOVE_TELEPORT to observers around new position
-    SendTeleportToObservers(dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation);
-#else
-    plMover->UpdateZone(newzone, newarea);
+    _player->UpdateZone(newzone, newarea);
 
     // new zone
     if (old_zone != newzone)
     {
         // honorless target
-        if (plMover->pvpInfo.inPvPEnforcedArea)
-            plMover->CastSpell(plMover, 2479, TRIGGERED_OLD_TRIGGERED);
+        if (_player->pvpInfo.inPvPEnforcedArea)
+            _player->CastSpell(_player, 2479, TRIGGERED_OLD_TRIGGERED);
     }
+
+#ifdef ENABLE_PLAYERBOTS
+    // reset moving for bot if any
+    if (_player->GetPlayerbotAI() && !_player->GetMotionMaster()->empty())
+    {
+        if (MovementGenerator* movgen = _player->GetMotionMaster()->top())
+            movgen->Reset(*_player);
+    }
+
+    // send MSG_MOVE_TELEPORT to observers around new position
+    SendTeleportToObservers(dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation);
 #endif
 
     m_anticheat->Teleport({ dest.coord_x, dest.coord_y, dest.coord_z, dest.orientation });
@@ -389,8 +382,8 @@ void WorldSession::HandleMoveTeleportAckOpcode(WorldPacket& recv_data)
     GetPlayer()->ProcessDelayedOperations();
 
     // a teleport takes the client out of the fly mode
-    if (plMover->IsInFlyMode())
-        plMover->SetCanFly(true);
+    if (_player->IsInFlyMode())
+        _player->SetCanFly(true);
 }
 
 void WorldSession::HandleMovementOpcodes(WorldPacket& recv_data)
@@ -480,6 +473,16 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recv_data)
             return;
     }
 
+    // skip all forced speed changes except last and unexpected
+    // in run/mounted case used one ACK and it must be skipped.m_forced_speed_changes[MOVE_RUN} store both.
+    // counted before the movement is checked: a refused acknowledgement still answers its order
+    bool moreSpeedChangesPending = false;
+    if (_player->m_forced_speed_changes[force_move_type] > 0)
+    {
+        --_player->m_forced_speed_changes[force_move_type];
+        moreSpeedChangesPending = _player->m_forced_speed_changes[force_move_type] > 0;
+    }
+
     Unit* mover = _player->GetMover();
 
     if (!ProcessMovementInfo(movementInfo, mover, _player, recv_data))
@@ -492,14 +495,8 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recv_data)
     data << newspeed;
     mover->SendMessageToAllWhoSeeMeMove(data, _player->GetObjectGuid());
 
-    // skip all forced speed changes except last and unexpected
-    // in run/mounted case used one ACK and it must be skipped.m_forced_speed_changes[MOVE_RUN} store both.
-    if (_player->m_forced_speed_changes[force_move_type] > 0)
-    {
-        --_player->m_forced_speed_changes[force_move_type];
-        if (_player->m_forced_speed_changes[force_move_type] > 0)
-            return;
-    }
+    if (moreSpeedChangesPending)
+        return;
 
     if (!_player->GetTransport() && fabs(mover->GetSpeed(move_type) - newspeed) > 0.01f)
     {
@@ -545,7 +542,11 @@ void WorldSession::HandleMoveNotActiveMoverOpcode(WorldPacket& recv_data)
     recv_data >> old_mover_guid;
     recv_data >> mi;
 
-    if (_player->IsClientControlled() && _player->GetMover() && _player->GetMover()->GetObjectGuid() == old_mover_guid)
+    // The client sends it for its own player only, when it stops moving it
+    if (old_mover_guid != _player->GetObjectGuid())
+        return;
+
+    if (_player->IsClientControlled(_player) && _player->GetMover() && _player->GetMover()->GetObjectGuid() == old_mover_guid)
     {
         sLog.outError("HandleMoveNotActiveMover: incorrect mover guid: mover is %s and should be %s instead of %s",
                       _player->GetMover()->GetGuidStr().c_str(),
@@ -555,8 +556,8 @@ void WorldSession::HandleMoveNotActiveMoverOpcode(WorldPacket& recv_data)
         return;
     }
 
-    if (!_player->IsTaxiFlying())
-        _player->m_movementInfo = mi;
+    // The client has stopped its player without telling the other clients
+    _player->ApplyClientStop();
 }
 
 void WorldSession::HandleMountSpecialAnimOpcode(WorldPacket& /*recvdata*/)
@@ -695,6 +696,20 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recv_data)
 
     Unit* mover = _player->GetMover();
 
+    // the client acknowledges the root of its player whatever unit it moves: the root flag alone follows the root state
+    // of the server
+    if (mover != _player && guid == _player->GetObjectGuid())
+    {
+        if (_player->IsImmobilizedState())
+        {
+            _player->m_movementInfo.RemoveMovementFlag(movementFlagsMask);
+            _player->m_movementInfo.AddMovementFlag(MOVEFLAG_ROOT);
+        }
+        else
+            _player->m_movementInfo.RemoveMovementFlag(MOVEFLAG_ROOT);
+        return;
+    }
+
     if (mover->GetObjectGuid() != guid)
         return;
 
@@ -710,7 +725,17 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recv_data)
     }
 
     if (!ProcessMovementInfo(movementInfo, mover, _player, recv_data))
+    {
+        // a refused move still answers the order: the root flag alone follows the root state of the server
+        if (mover->IsImmobilizedState())
+        {
+            mover->m_movementInfo.RemoveMovementFlag(movementFlagsMask);
+            mover->m_movementInfo.AddMovementFlag(MOVEFLAG_ROOT);
+        }
+        else
+            mover->m_movementInfo.RemoveMovementFlag(MOVEFLAG_ROOT);
         return;
+    }
 
     WorldPacket data(opcode == CMSG_FORCE_MOVE_UNROOT_ACK ? MSG_MOVE_UNROOT : MSG_MOVE_ROOT);
     data << guid.WriteAsPacked();
@@ -849,6 +874,10 @@ void WorldSession::HandleMoveTimeSkippedOpcode(WorldPacket& recv_data)
 
 bool WorldSession::ProcessMovementInfo(MovementInfo& movementInfo, Unit* mover, Player* plMover, WorldPacket& recv_data)
 {
+    // a character controlled by another unit is not moved by its own client, not even by its acknowledgements
+    if (_player->HasCharmer())
+        return false;
+
     if (plMover && plMover->IsBeingTeleported())
         return false;
 

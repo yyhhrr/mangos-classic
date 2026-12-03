@@ -268,27 +268,22 @@ std::vector<std::tuple<SpellEntry const*, Unit*, bool>> PetAI::PickSpellWithTarg
 {
     std::vector<std::tuple<SpellEntry const*, Unit*, bool>> nonblockingSpells;
     // Cast an opener spell, if stored
-    if (charmInfo->GetSpellOpener() != 0)
+    Spell* opener = charmInfo->GetSpellOpener();
+    if (opener && victim)
     {
-        uint32 minRange = charmInfo->GetSpellOpenerMinRange();
+        SpellEntry const* spellInfo = opener->m_spellInfo;
+        SpellCastResult result = charmInfo->CheckOrderedSpell(opener, victim);
 
         // Clear the spell opener in case target is too close
-        if (minRange != 0 && m_unit->IsWithinDistInMap(victim, minRange))
+        if (result == SPELL_FAILED_TOO_CLOSE)
             charmInfo->SetSpellOpener();
         // Use the spell opener if target is within the range and line of sight.
         // But do not drop the spell opener in case the condition is not met to give
         // opportunity to cast it when the victim gets visible or closer.
-        else if (m_unit->IsWithinDistInMap(victim, charmInfo->GetSpellOpenerMaxRange())
-                 && m_unit->IsWithinLOSInMap(victim, true))
+        else if (result != SPELL_FAILED_OUT_OF_RANGE && result != SPELL_FAILED_LINE_OF_SIGHT)
         {
-            uint32 spellId = charmInfo->GetSpellOpener();
-
             // Clear spell opener
             charmInfo->SetSpellOpener();
-
-            SpellEntry const* spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(spellId);
-            if (!spellInfo)
-                return nonblockingSpells;
 
             nonblockingSpells.emplace_back(spellInfo, victim, true);
             return nonblockingSpells;

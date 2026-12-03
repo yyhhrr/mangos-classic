@@ -2106,10 +2106,8 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
             // remove player from battleground on far teleport (when changing maps)
             if (BattleGround const* bg = GetBattleGround())
             {
-                // Note: at battleground join battleground id set before teleport
-                // and we already will found "current" battleground
-                // just need check that this is targeted map or leave
-                if (bg->GetMapId() != mapid)
+                // Note: a player accepting another battleground already has the id of the new one and has left this one
+                if (bg->GetInstanceId() == GetBattleGroundId() && bg->GetMapId() != mapid)
                     LeaveBattleground(false);               // don't teleport to entry point
             }
 
@@ -2275,6 +2273,8 @@ void Player::RemoveFromWorld()
         ///- Release charmed creatures, unsummon totems and remove pets/guardians
         sWorld.SetOnlinePlayer(GetTeam(), getRace(), getClass(), false);
         UnsummonAllTotems();
+        // the traps leave the map with the player, its other objects, such as portals, stay without it
+        RemoveAllTraps();
     }
 
     for (int i = PLAYER_SLOT_START; i < PLAYER_SLOT_END; ++i)
@@ -2297,6 +2297,37 @@ void Player::RemoveFromWorld()
     }
 
     Unit::RemoveFromWorld();
+}
+
+void Player::RemoveAllTraps()
+{
+    // out of the list first: Delete() removes an object from the world at once, which looks its owner up
+    std::vector<GameObject*> traps;
+    for (GameObjectList::iterator itr = m_gameObj.begin(); itr != m_gameObj.end();)
+    {
+        if ((*itr)->GetGoType() == GAMEOBJECT_TYPE_TRAP)
+        {
+            traps.push_back(*itr);
+            itr = m_gameObj.erase(itr);
+        }
+        else
+            ++itr;
+    }
+
+    for (ObjectGuid const& guid : m_linkedTraps)
+    {
+        // the guid of a trap already gone can name another unit's object
+        GameObject* trap = GetMap()->GetGameObject(guid);
+        if (trap && trap->GetOwnerGuid() == GetObjectGuid())
+            traps.push_back(trap);
+    }
+    m_linkedTraps.clear();
+
+    for (GameObject* trap : traps)
+    {
+        trap->SetRespawnTime(0);
+        trap->Delete();
+    }
 }
 
 float Player::GetNativeScale() const
@@ -2965,7 +2996,7 @@ void Player::InitStatsForLevel(bool reapplyMods)
 
     // cleanup unit flags (will be re-applied if need at aura load).
     RemoveFlag(UNIT_FIELD_FLAGS,
-               UNIT_FLAG_UNK_0 | UNIT_FLAG_SPAWNING | UNIT_FLAG_CLIENT_CONTROL_LOST | UNIT_FLAG_NOT_ATTACKABLE_1 |
+               UNIT_FLAG_SERVER_CONTROLLED | UNIT_FLAG_SPAWNING | UNIT_FLAG_CLIENT_CONTROL_LOST | UNIT_FLAG_NOT_ATTACKABLE_1 |
                UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_IMMUNE_TO_NPC    | UNIT_FLAG_LOOTING          |
                UNIT_FLAG_PET_IN_COMBAT  | UNIT_FLAG_SILENCED     | UNIT_FLAG_PACIFIED         |
                UNIT_FLAG_STUNNED        | UNIT_FLAG_IN_COMBAT    | UNIT_FLAG_DISARMED         |
@@ -4396,7 +4427,8 @@ void Player::ResurrectPlayer(float restore_percent, bool applySickness)
         RemoveAurasDueToSpell(20584);                       // speed bonuses
     RemoveAurasDueToSpell(8326);                            // SPELL_AURA_GHOST
 
-    SendMoveRoot(false);
+    if (!IsImmobilizedState())
+        SendMoveRoot(false);
 
     // set health/powers (0- will be set in caller)
     if (restore_percent > 0.0f)
@@ -15376,19 +15408,17 @@ void Player::_LoadMails(std::unique_ptr<QueryResult> queryResult)
 
 void Player::LoadPet()
 {
-    // fixme: the pet should still be loaded if the player is not in world
-    // just not added to the map
-    if (IsInWorld())
+    Pet* pet = new Pet;
+    // outside the world, as at a login that ends with a teleport, the pet is kept as temporarily unsummoned and summoned when
+    // the teleport ends: the spawn position, which reads the map, is only needed in the world
+    Position const spawnPos = IsInWorld() ? pet->GetPetSpawnPosition(this) : GetPosition();
+    if (!pet->LoadPetFromDB(this, spawnPos, 0, 0, true, 0, true))
     {
-        Pet* pet = new Pet;
-        if (!pet->LoadPetFromDB(this, pet->GetPetSpawnPosition(this), 0, 0, true, 0, true))
-        {
-            delete pet;
-            return;
-        }
-        if (IsMounted())
-            pet->SetModeFlags(PET_MODE_DISABLE_ACTIONS);
+        delete pet;
+        return;
     }
+    if (IsMounted())
+        pet->SetModeFlags(PET_MODE_DISABLE_ACTIONS);
 }
 
 void Player::_LoadQuestStatus(std::unique_ptr<QueryResult> queryResult)
@@ -18150,6 +18180,26 @@ void Player::LeaveBattleground(bool teleportToEntryPoint)
     }
 }
 
+void Player::RemoveBattleGroundQueueIdForInstance(uint32 instanceId)
+{
+    if (!instanceId)
+        return;
+
+    for (uint32 i = 0; i < PLAYER_MAX_BATTLEGROUND_QUEUES; ++i)
+    {
+        if (m_bgBattleGroundQueueID[i].invitedToInstance != instanceId)
+            continue;
+
+        m_bgBattleGroundQueueID[i].bgQueueTypeId = BATTLEGROUND_QUEUE_NONE;
+        m_bgBattleGroundQueueID[i].invitedToInstance = 0;
+
+        WorldPacket data;
+        sBattleGroundMgr.BuildBattleGroundStatusPacket(data, false, BATTLEGROUND_TYPE_NONE, 0, 0, i, STATUS_NONE, 0, 0);
+        GetSession()->SendPacket(data);
+        return;
+    }
+}
+
 bool Player::CanJoinToBattleground() const
 {
     // check Deserter debuff
@@ -18245,6 +18295,20 @@ void Player::LoseAtClient(ObjectGuid const& guid, WorldObject* target, ClientObj
         SetClientState(guid, target, clientObject, ClientObjectState::NONE);
     else if (clientObject->state == ClientObjectState::CREATED)
         SetClientState(guid, target, clientObject, ClientObjectState::OUT_OF_RANGE_PENDING);
+}
+
+// A unit possessed by this player before it exists at the client, such as a summoned one, is moved by the client from its
+// creation on: the mover changes as the creation is written, and the control is given right after it
+void Player::TakeControlAtCreation(Unit* unit, UpdateData& data)
+{
+    if (!unit->HasCharmer(GetObjectGuid()) || !unit->hasUnitState(UNIT_STAT_POSSESSED))
+        return;
+
+    if (GetMover() != unit)
+        SetMover(unit);
+
+    if (unit->IsClientControlled(this))
+        data.AddAfterCreatePacket(BuildClientControlUpdate(unit, true));
 }
 
 void Player::ScheduleCreate(WorldObject* target)
@@ -18356,7 +18420,13 @@ void Player::WriteViewChanges(UpdateData& data)
 
         std::stable_sort(creations.begin(), creations.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
         for (auto const& creation : creations)
-            creation.second->BuildCreateUpdateBlockForPlayer(data, this);
+        {
+            WorldObject* object = creation.second;
+            object->BuildCreateUpdateBlockForPlayer(data, this);
+
+            if (object->IsUnit())
+                TakeControlAtCreation(static_cast<Unit*>(object), data);
+        }
     }
 
     for (Item* item : m_pendingItemCreations)
@@ -19472,14 +19542,17 @@ void Player::UpdateClientControl(Unit const* target, bool enabled, bool forced) 
         // Sending disabled control multiple times for the same unit is harmless (seen in data all the time)
         // Do a double-check if we should enable it only
         if (forced || !enabled || target->IsClientControlled(this))
-        {
-            const PackedGuid& packedGuid = target->GetPackGUID();
-            WorldPacket data(SMSG_CLIENT_CONTROL_UPDATE, packedGuid.size() + 1);
-            data << packedGuid;
-            data << uint8(enabled);
-            GetSession()->SendPacket(data);
-        }
+            GetSession()->SendPacket(BuildClientControlUpdate(target, enabled));
     }
+}
+
+WorldPacket Player::BuildClientControlUpdate(Unit const* target, bool enabled)
+{
+    const PackedGuid& packedGuid = target->GetPackGUID();
+    WorldPacket data(SMSG_CLIENT_CONTROL_UPDATE, packedGuid.size() + 1);
+    data << packedGuid;
+    data << uint8(enabled);
+    return data;
 }
 
 void Player::UpdateZoneDependentAuras()
@@ -20359,6 +20432,11 @@ void Player::ResummonPetTemporaryUnSummonedIfAny()
 
     // not resummon in not appropriate state
     if (IsPetNeedBeTemporaryUnsummoned(nullptr))
+        return;
+
+    // a pet put away while its owner controls or charms another unit waits for the end of that control, as no pet can be
+    // summoned while a charm is held
+    if (!IsSelfMover() || HasCharm())
         return;
 
     if (GetPetGuid())

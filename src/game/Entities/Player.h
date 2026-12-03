@@ -892,6 +892,7 @@ class Player : public Unit
 
         void AddToWorld() override;
         void RemoveFromWorld() override;
+        void RemoveAllTraps();
 
         float GetNativeScale() const override;
 
@@ -1960,6 +1961,10 @@ class Player : public Unit
             }
         }
 
+        // frees the queue slot of the accepted invitation to a battleground that the player leaves without being in it,
+        // and clears that slot on the client
+        void RemoveBattleGroundQueueIdForInstance(uint32 instanceId);
+
         void SetInviteForBattleGroundQueueType(BattleGroundQueueTypeId bgQueueTypeId, uint32 instanceId)
         {
             for (auto& i : m_bgBattleGroundQueueID)
@@ -2604,6 +2609,8 @@ class Player : public Unit
         ClientObject* FindClientObject(ObjectGuid const& guid);
         void SeeAtClient(WorldObject* target, ClientObject* clientObject);
         void LoseAtClient(ObjectGuid const& guid, WorldObject* target, ClientObject* clientObject);
+        void TakeControlAtCreation(Unit* unit, UpdateData& data);
+        static WorldPacket BuildClientControlUpdate(Unit const* target, bool enabled);
 
         std::unordered_map<ObjectGuid, ClientObject> m_clientObjects;
         GuidVector m_pendingCreations;                      // may hold stale guids, checked against m_clientObjects

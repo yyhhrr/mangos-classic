@@ -1351,6 +1351,14 @@ inline bool IsDispelSpell(SpellEntry const* spellInfo)
     return IsSpellHaveEffect(spellInfo, SPELL_EFFECT_DISPEL);
 }
 
+inline bool IsDispelOnlySpell(SpellEntry const* spellInfo)
+{
+    for (uint32 effect : spellInfo->Effect)
+        if (effect != SPELL_EFFECT_NONE && effect != SPELL_EFFECT_DISPEL)
+            return false;
+    return IsDispelSpell(spellInfo);
+}
+
 inline bool isSpellBreakStealth(SpellEntry const* spellInfo)
 {
     return !spellInfo->HasAttribute(SPELL_ATTR_EX_ALLOW_WHILE_STEALTHED);
@@ -1505,10 +1513,20 @@ inline bool IsSpellUseWeaponSkill(SpellEntry const* spellInfo)
 
 inline uint32 GetDispellMask(int32 dispel)
 {
-    // Some spell effects use a negative misc value for all dispel types.
-    if (dispel < 0 || dispel == DISPEL_ALL)
+    if (dispel == DISPEL_ALL)
         return DISPEL_ALL_MASK;
-    return dispel < 32 ? (1u << dispel) : 0;
+    if (dispel < 0 || dispel >= 32)
+        return 0;
+    return 1u << dispel;
+}
+
+inline uint32 GetDispelEffectMask(SpellEntry const* spellInfo, uint32 effectIndex)
+{
+    int32 dispel = spellInfo->EffectMiscValue[effectIndex];
+    // Princess Yauj's Dispel uses -1 in the original spell data.
+    if (spellInfo->Id == 25808 && dispel == -1)
+        dispel = DISPEL_ALL;
+    return GetDispellMask(dispel);
 }
 
 inline bool IsAuraAddedBySpell(uint32 auraType, uint32 spellId)

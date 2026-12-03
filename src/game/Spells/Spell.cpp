@@ -2084,6 +2084,7 @@ void Spell::SetTargetMap(SpellEffectIndex effIndex, uint32 targetMode, bool targ
                         case 17: // barrens
                         case 141: // teldrassil
                         case 148: // darkshore
+                        case 215: // mulgore
                         case 1657: // darnassus
                             minimumRequiredSkill = 0;
                             break;
@@ -2550,8 +2551,12 @@ void Spell::SetTargetMap(SpellEffectIndex effIndex, uint32 targetMode, bool targ
                     if (groupTarget == target || groupTarget == pTarget)
                         continue;
 
+                    // the units of a member on another map belong to another map thread
+                    if (!groupTarget || !m_caster->IsInMap(groupTarget))
+                        continue;
+
                     // CanAssist check duel and controlled by enemy
-                    if (groupTarget && groupTarget->GetSubGroup() == subgroup && m_caster->CanAssistSpell(groupTarget, m_spellInfo))
+                    if (groupTarget->GetSubGroup() == subgroup && m_caster->CanAssistSpell(groupTarget, m_spellInfo))
                     {
                         if (pTarget->IsWithinDistInMap(groupTarget, radius))
                             tempUnitList.push_back(groupTarget);
@@ -2644,6 +2649,10 @@ void Spell::SetTargetMap(SpellEffectIndex effIndex, uint32 targetMode, bool targ
                 for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
                 {
                     Player* target = itr->getSource();
+
+                    // the units of a member on another map belong to another map thread
+                    if (target && !m_caster->IsInMap(target))
+                        continue;
 
                     // CanAssist check duel and controlled by enemy
                     if (target)
@@ -5098,37 +5107,16 @@ SpellCastResult Spell::CheckCast(bool strict)
                 }
             }
 
-            // Classic only (seems to be handled client side tbc and later (not verified)) - Only check effect 0
-            // Spells such as Abolish Poison have dispel on effect 1 but should be castable even if target not poisoned
-            // shield slam has dispel on effect 0 which should be castable even if nothing to dispel
-            if (m_spellInfo->Effect[0] == SPELL_EFFECT_DISPEL
-                && m_spellInfo->Effect[1] == SPELL_EFFECT_NONE
-                && m_spellInfo->Effect[2] == SPELL_EFFECT_NONE)
+            // A spell made only of dispels fails when they would remove no aura from the units they hit (the rule of
+            // EffectDispel: a friend's magic buffs and an enemy's magic debuffs do not count). Not checked: area dispels,
+            // whose unit target, if any, is not the set of units they hit, and gameobject casts, which have no unit caster
+            if (m_caster && IsDispelOnlySpell(m_spellInfo) && !IsAreaOfEffectSpell(m_spellInfo) && !HasAuraToDispel(target))
             {
-                bool dispelTarget = false;
-                // EffectMiscValue is a DispelType; DISPEL_ALL covers several types, so test the mask as Spell::EffectDispel does
-                uint32 checkMask = GetDispellMask(m_spellInfo->EffectMiscValue[0]);
-                SpellEntry const* spell = nullptr;
-
-                Unit::SpellAuraHolderMap& Auras = target->GetSpellAuraHolderMap();
-                for (Unit::SpellAuraHolderMap::iterator iter = Auras.begin(); iter != Auras.end(); ++iter)
-                {
-                    spell = iter->second->GetSpellProto();
-                    if (((1 << spell->Dispel) & checkMask) != 0)
-                    {
-                        dispelTarget = true;
-                        break;
-                    }
-                }
-
-                if (!dispelTarget)
-                {
-                    // Don't report triggered spells
-                    if (m_triggeredByAuraSpell || m_IsTriggeredSpell)
-                        return SPELL_FAILED_DONT_REPORT;
-                    else
-                        return SPELL_FAILED_NOTHING_TO_DISPEL;
-                }
+                // Don't report triggered spells
+                if (m_triggeredByAuraSpell || m_IsTriggeredSpell)
+                    return SPELL_FAILED_DONT_REPORT;
+                else
+                    return SPELL_FAILED_NOTHING_TO_DISPEL;
             }
 
             if (m_spellInfo->MaxTargetLevel && target->GetLevel() > m_spellInfo->MaxTargetLevel)
@@ -5186,7 +5174,10 @@ SpellCastResult Spell::CheckCast(bool strict)
                         return SPELL_FAILED_BAD_TARGETS;
                     switch (data.filter)
                     {
-                        case TARGET_HARMFUL: if (!originalCaster->CanAttackSpell(target, m_spellInfo)) return SPELL_FAILED_BAD_TARGETS; break;
+                        case TARGET_HARMFUL:
+                            if (!originalCaster->CanAttackSpell(target, m_spellInfo))
+                                return target->IsAlive() || m_spellInfo->HasAttribute(SPELL_ATTR_EX2_ALLOW_DEAD_TARGET) ? SPELL_FAILED_BAD_TARGETS : SPELL_FAILED_TARGETS_DEAD;
+                            break;
                         case TARGET_HELPFUL: if (!originalCaster->CanAssistSpell(target, m_spellInfo)) return SPELL_FAILED_BAD_TARGETS; break;
                         case TARGET_PARTY:
                         case TARGET_GROUP: if (!m_trueCaster->CanAssistSpell(target, m_spellInfo) || !m_caster->IsInGroup(target, targetType == TARGET_UNIT_PARTY)) return SPELL_FAILED_BAD_TARGETS; break;
@@ -6109,6 +6100,23 @@ SpellCastResult Spell::CheckCast(bool strict)
 
     // all ok
     return OnCheckCast(strict);
+}
+
+bool Spell::HasAuraToDispel(Unit const* target) const
+{
+    for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+    {
+        if (m_spellInfo->Effect[i] != SPELL_EFFECT_DISPEL)
+            continue;
+
+        // an effect on the caster hits the caster, whatever the unit target of the cast
+        Unit const* effectTarget = m_spellInfo->EffectImplicitTargetA[i] == TARGET_UNIT_CASTER ? m_caster : target;
+        uint32 dispelMask = GetDispelEffectMask(m_spellInfo, i);
+        for (auto const& holderPair : effectTarget->GetSpellAuraHolderMap())
+            if (holderPair.second->IsDispellableByMask(dispelMask, m_caster, m_spellInfo))
+                return true;
+    }
+    return false;
 }
 
 SpellCastResult Spell::CheckCasterAuras(uint32& param1) const
@@ -7447,8 +7455,12 @@ void Spell::FillRaidOrPartyTargets(UnitList& targetUnitMap, Unit* member, float 
         {
             Player* Target = itr->getSource();
 
+            // the units of a member on another map belong to another map thread
+            if (!Target || !m_caster->IsInMap(Target))
+                continue;
+
             // CanAssist check duel and controlled by enemy
-            if (Target && (raid || subgroup == Target->GetSubGroup())
+            if ((raid || subgroup == Target->GetSubGroup())
                     && m_caster->CanAssistSpell(Target, m_spellInfo))
             {
                 if (((Target == m_caster) && withcaster) ||

@@ -2140,6 +2140,9 @@ void Spell::EffectOpenLock(SpellEffectIndex eff_idx)
         if (Unit* owner = gameObjTarget->GetOwner())
             player->SetOutOfCombatWithVictim(owner);
 
+        if (!gameObjTarget->GetGOInfo()->KeepsLockWhenOpened())
+            gameObjTarget->RemoveFlag(GAMEOBJECT_FLAGS, GO_FLAG_LOCKED);
+
         SendLoot(gameObjTarget->GetObjectGuid(), LOOT_SKINNING, LockType(m_spellInfo->EffectMiscValue[eff_idx]));
         m_spellLog.AddLog(uint32(SPELL_EFFECT_OPEN_LOCK), gameObjTarget->GetObjectGuid());
     }
@@ -2348,7 +2351,7 @@ void Spell::EffectDispel(SpellEffectIndex eff_idx)
     std::list <std::pair<SpellAuraHolder*, uint32> > dispelList;
 
     // Create dispel mask by dispel type
-    uint32 dispelMask = GetDispellMask(m_spellInfo->EffectMiscValue[eff_idx]);
+    uint32 dispelMask = GetDispelEffectMask(m_spellInfo, eff_idx);
     Unit::SpellAuraHolderMap const& auras = unitTarget->GetSpellAuraHolderMap();
     for (Unit::SpellAuraHolderMap::const_iterator itr = auras.begin(); itr != auras.end(); ++itr)
     {
@@ -4656,7 +4659,9 @@ void Spell::EffectSummonObject(SpellEffectIndex eff_idx)
 
     if (ObjectGuid guid = m_caster->m_ObjectSlotGuid[slot])
     {
-        if (GameObject* obj = m_caster ? m_caster->GetMap()->GetGameObject(guid) : nullptr)
+        // the slot keeps the guid of a vanished object, which the map can give again to another unit's object
+        GameObject* obj = m_caster->GetMap()->GetGameObject(guid);
+        if (obj && obj->GetOwnerGuid() == m_caster->GetObjectGuid())
         {
             obj->SetLootState(GO_JUST_DEACTIVATED);
             m_caster->RemoveGameObject(obj, false, m_spellInfo->Id != obj->GetSpellId());

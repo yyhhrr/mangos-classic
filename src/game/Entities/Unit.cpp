@@ -5830,6 +5830,20 @@ void Unit::AddWildGameObject(GameObject* gameObj)
     }
 }
 
+void Unit::AddLinkedTrap(GameObject* linkedTrap)
+{
+    // Remove outdated linked traps
+    for (GuidSet::iterator itr = m_linkedTraps.begin(); itr != m_linkedTraps.end();)
+    {
+        if (GetMap()->GetGameObject(*itr))
+            ++itr;
+        else
+            m_linkedTraps.erase(itr++);
+    }
+
+    m_linkedTraps.insert(linkedTrap->GetObjectGuid());
+}
+
 void Unit::RemoveGameObject(GameObject* gameObj, bool del, bool removeAura)
 {
     MANGOS_ASSERT(gameObj && gameObj->GetOwnerGuid() == GetObjectGuid());
@@ -5896,6 +5910,11 @@ void Unit::RemoveAllGameObjects()
     // wild summoned GOs - only remove references, do not remove GOs
     m_gameObj.clear();
     m_wildGameObjs.clear();
+    m_linkedTraps.clear();
+
+    // the slots name objects of this map, other maps give the same guids to other objects
+    for (ObjectGuid& guid : m_ObjectSlotGuid)
+        guid.Clear();
 }
 
 void Unit::AddCreature(uint32 spellId, Creature* creature)
@@ -9544,8 +9563,8 @@ CharmInfo* Unit::InitCharmInfo(Unit* charm)
 CharmInfo::CharmInfo(Unit* unit) :
     m_unit(unit), m_ai(nullptr), m_combatData(nullptr),
     m_CommandState(COMMAND_FOLLOW),
-    m_petnumber(0), m_petLastAttackCommandTime(0), m_opener(0), m_openerMinRange(0),
-    m_openerMaxRange(0), m_unitFieldFlags(0), m_unitFieldBytes2_1(0), m_retreating(false), m_stayPosSet(false),
+    m_petnumber(0), m_petLastAttackCommandTime(0),
+    m_unitFieldFlags(0), m_unitFieldBytes2_1(0), m_retreating(false), m_stayPosSet(false),
     m_stayPosX(0), m_stayPosY(0), m_stayPosZ(0),
     m_stayPosO(0), m_walk(true), m_deleted(false)
 {
@@ -9582,6 +9601,9 @@ void CharmInfo::SetCharmState(UnitAI* ai, bool withNewThreatList /*= true*/)
 
 void CharmInfo::ResetCharmState()
 {
+    // an order ends with the control that gave it
+    SetSpellOpener();
+
     // Restore specific pre-charm flags
     // Restore entire bytes2_1
     m_unit->SetByteValue(UNIT_FIELD_BYTES_2, UNIT_BYTES_2_OFFSET_MISC_FLAGS, m_unitFieldBytes2_1);
@@ -9823,6 +9845,27 @@ void CharmInfo::SetPetNumber(uint32 petnumber, bool statwindow)
         m_unit->SetUInt32Value(UNIT_FIELD_PETNUMBER, 0);
 }
 
+void CharmInfo::SetSpellOpener(Spell* opener /*= nullptr*/)
+{
+    m_opener.reset(opener);
+}
+
+SpellCastResult CharmInfo::CheckOrderedSpell(Spell* spell, Unit* target) const
+{
+    spell->m_targets.setUnitTarget(target);
+    SpellCastResult result = spell->CheckRange(true);
+    // a spell cast on the next melee swing goes off when the swing reaches the target
+    if (result == SPELL_CAST_OK && IsNextMeleeSwingSpell(spell->m_spellInfo) && !m_unit->CanReachWithMeleeAttack(target))
+        result = SPELL_FAILED_OUT_OF_RANGE;
+    // CheckCast tests cooldowns before range, and a unit on its way to the target may be on global cooldown
+    if (result == SPELL_CAST_OK)
+        result = spell->CheckCast(true);
+    // the spell keeps no pointer to another object after its checks
+    spell->m_targets = SpellCastTargets();
+    spell->SetEventTarget(nullptr);
+    return result;
+}
+
 void CharmInfo::SetCommandState(CommandStates st)
 {
     m_CommandState = st;
@@ -10029,6 +10072,16 @@ void Unit::InterruptMoving(bool forceSendStop /*=false*/)
     }
 
     StopMoving(forceSendStop || isMoving);
+}
+
+void Unit::ApplyClientStop()
+{
+    uint32 stoppedFlags = MOVEFLAG_MASK_XY | MOVEFLAG_TURN_LEFT | MOVEFLAG_TURN_RIGHT | MOVEFLAG_PITCH_UP | MOVEFLAG_PITCH_DOWN |
+        MOVEFLAG_JUMPING | MOVEFLAG_FALLINGFAR;
+    if (!movespline->Finalized())
+        stoppedFlags &= ~uint32(MOVEFLAG_FORWARD);
+
+    m_movementInfo.RemoveMovementFlag(MovementFlags(stoppedFlags));
 }
 
 bool Unit::SetConfused(bool apply, ObjectGuid casterGuid, uint32 spellID)
@@ -11115,6 +11168,10 @@ void Unit::UpdateSplineMovement(uint32 t_diff)
         POSITION_UPDATE_DELAY = 400,
     };
 
+    // a position set in place reaches the map here, outside of any grid visit
+    if (m_needsMapRelocation)
+        RelocateOnMap(GetPosition());
+
     if (movespline->Finalized())
         return;
 #ifdef BUILD_METRICS
@@ -11190,8 +11247,16 @@ void Unit::UpdateSplinePosition(bool relocateOnly)
     if (relocateOnly)
     {
         Relocate(pos.x, pos.y, pos.z, pos.o);
+        m_needsMapRelocation = true;
         return;
     }
+
+    RelocateOnMap(pos);
+}
+
+void Unit::RelocateOnMap(Position const& pos)
+{
+    m_needsMapRelocation = false;
 
     if (IsPlayer())
         static_cast<Player*>(this)->SetPosition(pos.x, pos.y, pos.z, pos.o);
@@ -11209,6 +11274,22 @@ void Unit::EndSpline()
 {
     m_movementInfo.RemoveMovementFlag(MovementFlags(MOVEFLAG_SPLINE_ENABLED | MOVEFLAG_FORWARD));
     movespline->_Finalize();
+}
+
+// The client moving this unit sends CMSG_MOVE_SPLINE_DONE at the end of the spline, then its next moves, refused while
+// the spline runs here. The spline ends here at a map update, and the moves of a client with a low latency can be
+// handled in the world update just before it. The client starts its copy when it receives it: it cannot reach the end
+// before the duration has passed since the launch.
+void Unit::EndSplineDoneByClient(uint32 splineId)
+{
+    if (movespline->Finalized() || movespline->GetId() != splineId || movespline->isCyclic())
+        return;
+
+    if (WorldTimer::getMSTimeDiff(movespline->GetLaunchTime(), WorldTimer::getMSTime()) < movespline->Duration())
+        return;
+
+    EndSpline();
+    UpdateSplinePosition();
 }
 
 void Unit::ForceHealthAndPowerUpdate()
@@ -11277,7 +11358,7 @@ Unit* Unit::TakePossessOf(SpellEntry const* spellEntry, uint32 effIdx, float x, 
         player->UnsummonPetTemporaryIfAny();
 
         player->GetCamera().SetView(possessed);                         // modify camera view to the creature view
-        player->SetMover(possessed);                                    // set mover so now we know that creature is "moved" by this unit
+        // the player moves the creature once it is created at the client (Player::TakeControlAtCreation)
     }
 
     // init CharmInfo class that will hold charm data
@@ -11464,7 +11545,11 @@ bool Unit::TakeCharmOf(Unit* charmed, uint32 spellId, bool advertised /*= true*/
 
     // Update charmed's client control status before altering flags
     if (const Player* controllingClientPlayer = charmed->GetClientControlling())
+    {
         controllingClientPlayer->UpdateClientControl(charmed, false);
+        // The client stops the unit without telling the other clients: stop it for everyone
+        charmed->StopMoving(true);
+    }
 
     // stop attacking
     charmed->AttackStop(true, true);
@@ -11669,6 +11754,8 @@ void Unit::Uncharm(Unit* charmed, uint32 spellId)
     {
         charmed->clearUnitState(UNIT_STAT_POSSESSED);
         charmed->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_POSSESSED);
+        // The client of the possessor stops the unit without telling anyone
+        charmed->ApplyClientStop();
     }
     charmed->SetCharmerGuid(ObjectGuid());
     if (advertised)
@@ -11698,6 +11785,11 @@ void Unit::Uncharm(Unit* charmed, uint32 spellId)
             Unit* source = (fears.empty() ? nullptr : fears.back()->GetCaster());
             charmed->GetMotionMaster()->MoveFleeing(source ? source : this);
         }
+    }
+    else if (possess && charmed->movespline->Finalized())
+    {
+        // The other clients still see the last moves of the possessor: stop the unit for everyone
+        charmed->StopMoving(true);
     }
 
     const Position charmStartPosition = charmed->GetCharmInfo()->GetCharmStartPosition();
@@ -11828,8 +11920,9 @@ void Unit::Uncharm(Unit* charmed, uint32 spellId)
 
     if (player)
     {
-        // Player pet can be re-summoned here
-        if (advertised)
+        // the pet and the pet bar given up for a possession or an advertised charm come back at its end, unless another
+        // advertised charm holds their place
+        if ((advertised || possess) && !HasCharm())
         {
             player->ResummonPetTemporaryUnSummonedIfAny();
 

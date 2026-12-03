@@ -466,7 +466,7 @@ enum UnitVisibility
 enum UnitFlags
 {
     UNIT_FLAG_NONE                  = 0x00000000,
-    UNIT_FLAG_UNK_0                 = 0x00000001,           // Movement checks disabled, likely paired with loss of client control packet. We use it to add custom cliffwalking to GM mode until actual usecases will be known.
+    UNIT_FLAG_SERVER_CONTROLLED     = 0x00000001,           // a player with this flag is not client controlled (client: CGUnit_C::IsClientControlled); retail sends it for some stunned players, never to their own client
     UNIT_FLAG_SPAWNING              = 0x00000002,           // not attackable
     UNIT_FLAG_CLIENT_CONTROL_LOST   = 0x00000004,           // Generic unspecified loss of control initiated by server script, movement checks disabled, paired with loss of client control packet.
     UNIT_FLAG_PLAYER_CONTROLLED     = 0x00000008,           // players, pets, totems, guardians, companions, charms, any units associated with players
@@ -923,16 +923,13 @@ class CharmInfo
         float GetStayPosZ() const { return m_stayPosZ; }
         float GetStayPosO() const { return m_stayPosO; }
 
-        uint32 GetSpellOpener() const { return m_opener; }
-        uint32 GetSpellOpenerMinRange() const { return m_openerMinRange; }
-        uint32 GetSpellOpenerMaxRange() const { return m_openerMaxRange; }
+        // The opener is the spell ordered on a target out of range or out of sight, owned by the unit until it reaches
+        // the target: it is only checked, never cast, and holds no target between two checks
+        Spell* GetSpellOpener() const { return m_opener.get(); }
 
-        void SetSpellOpener(uint32 spellId = 0, uint32 minRange = 0, uint32 maxRange = 0)
-        {
-            m_opener = spellId;
-            m_openerMinRange = minRange;
-            m_openerMaxRange = maxRange;
-        }
+        void SetSpellOpener(Spell* opener = nullptr);
+        // Checks of a spell against a unit target without casting it: range first, all the others only within range
+        SpellCastResult CheckOrderedSpell(Spell* spell, Unit* target) const;
 
         UnitAI* GetAI() const { return m_ai; }
         CombatData* GetCombatData() const { return m_combatData; };
@@ -954,9 +951,7 @@ class CharmInfo
         CommandStates       m_CommandState;
         uint32              m_petnumber;
         uint32              m_petLastAttackCommandTime;
-        uint32              m_opener;
-        uint32              m_openerMinRange;
-        uint32              m_openerMaxRange;
+        std::unique_ptr<Spell> m_opener;
         uint32              m_unitFieldFlags;
         uint8               m_unitFieldBytes2_1;
         bool                m_retreating;
@@ -2162,6 +2157,7 @@ class Unit : public WorldObject
         GameObject* GetGameObject(uint32 spellId) const;
         void AddGameObject(GameObject* gameObj);
         void AddWildGameObject(GameObject* gameObj);
+        void AddLinkedTrap(GameObject* linkedTrap);
         void RemoveGameObject(GameObject* gameObj, bool del, bool removeAura = true);
         void RemoveGameObject(uint32 spellid, bool del);
         void RemoveAllGameObjects();
@@ -2284,6 +2280,8 @@ class Unit : public WorldObject
         bool IsStopped() const { return !(hasUnitState(UNIT_STAT_MOVING)); }
         void StopMoving(bool forceSendStop = false);
         void InterruptMoving(bool forceSendStop = false);
+        // The client that moved the unit has stopped it on its side: its moves, turns and fall end, a server spline keeps its move
+        void ApplyClientStop();
 
         ///----------Various crowd control methods-----------------
         inline bool IsCrowdControlled() const { return HasFlag(UNIT_FIELD_FLAGS, (UNIT_FLAG_CONFUSED | UNIT_FLAG_FLEEING | UNIT_FLAG_STUNNED)); }
@@ -2449,6 +2447,7 @@ class Unit : public WorldObject
         uint32 ShouldPerformObjectUpdate(uint32 const diff) override;
 
         void UpdateSplinePosition(bool relocateOnly = false);
+        void EndSplineDoneByClient(uint32 splineId);
         void SendFlightSplineSyncIfNeeded();
 
         virtual bool CanCallForAssistance() const { return true; }
@@ -2517,6 +2516,7 @@ class Unit : public WorldObject
         GameObjectList m_gameObj;
         typedef std::map<uint32, ObjectGuid> WildGameObjectMap;
         WildGameObjectMap m_wildGameObjs;
+        GuidSet m_linkedTraps;                              // traps linked to this unit's objects, which carry it as owner
         bool m_isSorted;
         uint32 m_transform;
 
@@ -2610,6 +2610,7 @@ class Unit : public WorldObject
     private:
         void CleanupDeletedAuras();
         void UpdateSplineMovement(uint32 t_diff);
+        void RelocateOnMap(Position const& pos);
 
         Unit* _GetTotem(TotemSlot slot) const;              // for templated function without include need
         Pet* _GetPet(ObjectGuid guid) const;                // for templated function without include need
@@ -2628,6 +2629,7 @@ class Unit : public WorldObject
         Position m_last_notified_position;
         BasicEvent* m_AINotifyEvent;
         ShortTimeTracker m_movesplineTimer;
+        bool m_needsMapRelocation = false;                  // position set in place, given to the map at the next update
         bool m_hasPeriodicAura;
 
         Diminishing m_Diminishing;
