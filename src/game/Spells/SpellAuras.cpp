@@ -1369,6 +1369,10 @@ void Aura::HandleAuraDummy(bool apply, bool Real)
     {
         if (IsQuestTameSpell(GetId()) && target->IsAlive())
         {
+            // the beast is tamed only when the channel runs its full duration
+            if (m_removeMode != AURA_REMOVE_BY_EXPIRE)
+                return;
+
             Unit* caster = GetCaster();
             if (!caster || !caster->IsAlive())
                 return;
@@ -5827,6 +5831,15 @@ bool SpellAuraHolder::HasModifier(const uint64& modId) const
     for (uint8 i = 0; i < MAX_EFFECT_INDEX; i++)
         if (m_auras[i] && m_auras[i]->GetSpellModifier())
             if (m_auras[i]->GetSpellModifier()->modId == modId)
+                return true;
+    return false;
+}
+
+bool SpellAuraHolder::HasChargedSpellModifier() const
+{
+    for (uint8 i = 0; i < MAX_EFFECT_INDEX; i++)
+        if (m_auras[i] && m_auras[i]->GetSpellModifier())
+            if (m_auras[i]->GetSpellModifier()->isFinite)
                 return true;
     return false;
 }

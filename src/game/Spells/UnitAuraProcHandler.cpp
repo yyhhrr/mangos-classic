@@ -676,6 +676,42 @@ Unit::SpellProcEventTriggerCheck Unit::IsTriggeredAtSpellProcEvent(ProcExecution
     if (!canProc[EFFECT_INDEX_0] && !canProc[EFFECT_INDEX_1] && !canProc[EFFECT_INDEX_2])
         return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
 
+    if (spellProto->HasAttribute(SPELL_ATTR_EX2_PROC_COOLDOWN_ON_FAILURE))
+    {
+        // a channel whose own hit can proc the aura makes the one roll of the channel itself: the spells it casts make none,
+        // also when the proc cooldown keeps the channel from rolling
+        if (data.spell && IsChanneledSpell(data.spell->m_spellInfo))
+            for (uint8 i = 0; i < MAX_EFFECT_INDEX; ++i)
+                if (Aura* aura = holder->m_auras[i])
+                    data.spell->RegisterAuraProc(aura);
+
+        // a failed roll arms the proc cooldown as a success does, so no roll is made while it runs
+        if (!holder->IsProcReady(GetMap()->GetCurrentClockTime()))
+            return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+        // the spells cast by a channel share one roll while it lasts, made by the first of them to get here
+        if (data.spell)
+        {
+            SpellEntry const* channelInfo = data.spell->GetTriggeredByAuraSpellInfo();
+            if (channelInfo && IsChanneledSpell(channelInfo))
+            {
+                Unit* caster = data.spell->GetCaster();
+                Spell* channel = caster ? caster->GetCurrentSpell(CURRENT_CHANNELED_SPELL) : nullptr;
+                if (!channel || channel->m_spellInfo->Id != channelInfo->Id)
+                    return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+                for (uint8 i = 0; i < MAX_EFFECT_INDEX; ++i)
+                    if (Aura* aura = holder->m_auras[i])
+                        if (channel->IsAuraProcced(aura))
+                            return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_FAILED;
+
+                for (uint8 i = 0; i < MAX_EFFECT_INDEX; ++i)
+                    if (Aura* aura = holder->m_auras[i])
+                        channel->RegisterAuraProc(aura);
+            }
+        }
+    }
+
     if (roll_chance_f(chance))
         return SpellProcEventTriggerCheck::SPELL_PROC_TRIGGER_OK;
     else
@@ -1728,6 +1764,16 @@ SpellAuraProcResult Unit::HandleInvisibilityAuraProc(ProcExecutionData& data)
         return SPELL_AURA_PROC_FAILED;
 
     RemoveAurasDueToSpell(triggeredByAura->GetId());
+    return SPELL_AURA_PROC_OK;
+}
+
+SpellAuraProcResult Unit::HandleNULLProc(ProcExecutionData& data)
+{
+    // no proc handler for this aura type, its proc only spends a charge
+    // but the charges of an aura with a spell modifier are spent by the spells that use the modifier
+    if (data.triggeredByAura->GetHolder()->HasChargedSpellModifier())
+        return SPELL_AURA_PROC_CANT_TRIGGER;
+
     return SPELL_AURA_PROC_OK;
 }
 
