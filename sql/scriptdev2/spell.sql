@@ -76,6 +76,8 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 (17244,'spell_anastari_possess'),
 (17536,'spell_awaken_kerlonian'),
 (18153,'spell_kodo_kombobulator'),
+(18172,'spell_kodo_kombobulator_player_buff'),
+(18269,'spell_kodo_kombobulator_despawn'),
 (18969,'spell_taelan_death'),
 (19134,'spell_intimidating_shout'),
 (19636,'spell_fire_blossom'),
@@ -370,6 +372,11 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 
 -- Mage
 INSERT INTO spell_scripts(Id, ScriptName) VALUES
+(11213,'spell_arcane_concentration'),
+(12574,'spell_arcane_concentration'),
+(12575,'spell_arcane_concentration'),
+(12576,'spell_arcane_concentration'),
+(12577,'spell_arcane_concentration'),
 (11170,'spell_shatter_mage'),
 (12982,'spell_shatter_mage'),
 (12983,'spell_shatter_mage'),
