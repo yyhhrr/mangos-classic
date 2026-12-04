@@ -328,18 +328,7 @@ bool Creature::InitEntry(uint32 Entry, CreatureData const* data /*=nullptr*/, Ga
 
     CreatureInfo const* cinfo = normalInfo;
 
-    SetEntry(Entry);                                        // normal entry always
-    m_creatureInfo = cinfo;                                 // map mode related always
-
-    SetObjectScale(cinfo->Scale);
-
-    // equal to player Race field, but creature does not have race
-    SetByteValue(UNIT_FIELD_BYTES_0, UNIT_BYTES_0_OFFSET_RACE, 0);
-
-    // known valid are: CLASS_WARRIOR,CLASS_PALADIN,CLASS_ROGUE,CLASS_MAGE
-    SetByteValue(UNIT_FIELD_BYTES_0, UNIT_BYTES_0_OFFSET_CLASS, uint8(cinfo->UnitClass));
-
-    uint32 display_id = ChooseDisplayId(GetCreatureInfo(), data, eventData);
+    uint32 display_id = ChooseDisplayId(cinfo, data, eventData);
     if (!display_id)                                        // Cancel load if no display id
     {
         sLog.outErrorDb("Creature (Entry: %u) has no model defined in table `creature_template`, can't load.", Entry);
@@ -352,6 +341,20 @@ bool Creature::InitEntry(uint32 Entry, CreatureData const* data /*=nullptr*/, Ga
         sLog.outErrorDb("Creature (Entry: %u) has no model info defined in table `creature_model_info`, can't load.", Entry);
         return false;
     }
+
+    // The template and model are valid. Clear immunities while the old template is still current.
+    ClearImmunitiesSet();
+
+    SetEntry(Entry);                                        // normal entry always
+    m_creatureInfo = cinfo;                                 // map mode related always
+
+    SetObjectScale(cinfo->Scale);
+
+    // equal to player Race field, but creature does not have race
+    SetByteValue(UNIT_FIELD_BYTES_0, UNIT_BYTES_0_OFFSET_RACE, 0);
+
+    // known valid are: CLASS_WARRIOR,CLASS_PALADIN,CLASS_ROGUE,CLASS_MAGE
+    SetByteValue(UNIT_FIELD_BYTES_0, UNIT_BYTES_0_OFFSET_CLASS, uint8(cinfo->UnitClass));
 
     display_id = minfo->modelid;                            // it can be different (for another gender)
 
@@ -501,9 +504,6 @@ bool Creature::InitEntry(uint32 Entry, CreatureData const* data /*=nullptr*/, Ga
 
 bool Creature::UpdateEntry(uint32 Entry, const CreatureData* data /*=nullptr*/, GameEventCreatureData const* eventData /*=nullptr*/, bool preserveHPAndPower /*=true*/)
 {
-    // the immunity set belongs to the current template
-    ClearImmunitiesSet();
-
     if (!InitEntry(Entry, data, eventData))
         return false;
 
