@@ -122,8 +122,7 @@ void GameObject::AddToWorld()
             GetMap()->AddDbGuidObject(this);
     }
 
-    if (m_model)
-        GetMap()->InsertGameObjectModel(*m_model);
+    AddModelToMap();
 
     WorldObject::AddToWorld();
 
@@ -274,6 +273,11 @@ bool GameObject::Create(uint32 dbGuid, uint32 guidlow, uint32 name_id, Map* map,
         default:
             break;
     }
+
+    // the state of a spawn overrides the default of its template, before scripts see the object
+    if (GameObjectData const* data = sObjectMgr.GetGOData(dbGuid))
+        if (data->goState != -1)
+            SetGoState(GOState(data->goState));
 
     if (goinfo->StringId)
         SetStringId(goinfo->StringId, true);
@@ -935,9 +939,6 @@ bool GameObject::LoadFromDB(uint32 dbGuid, Map* map, uint32 newGuid, uint32 forc
 
     if (!Create(dbGuid, newGuid, entry, map, x, y, z, ang, rotation0, rotation1, rotation2, rotation3, animprogress, GO_STATE_READY))
         return false;
-
-    if (data->goState != -1)
-        SetGoState(GOState(data->goState));
 
     if (group)
         SetGameObjectGroup(group);
@@ -2128,12 +2129,13 @@ void GameObject::UpdateCollisionState() const
 
 void GameObject::UpdateModel()
 {
-    if (m_model && IsInWorld() && GetMap()->ContainsGameObjectModel(*m_model))
+    if (m_model && GetMap()->ContainsGameObjectModel(*m_model))
         GetMap()->RemoveGameObjectModel(*m_model);
     delete m_model;
 
     m_model = GameObjectModel::construct(this);
-    if (m_model)
+    // out of the world, the model is added to the map when the object enters it
+    if (m_model && IsInWorld())
         GetMap()->InsertGameObjectModel(*m_model);
 }
 

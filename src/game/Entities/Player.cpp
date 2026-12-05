@@ -3543,15 +3543,12 @@ bool Player::IsNeedCastPassiveLikeSpellAtLearn(SpellEntry const* spellInfo) cons
 {
     ShapeshiftForm form = GetShapeshiftForm();
 
-    // Form-restricted passives must not bypass their stance requirement when learned or loaded.
-    if (spellInfo->HasAttribute(SPELL_ATTR_EX_CAST_WHEN_LEARNED) && (!spellInfo->HasAttribute(SPELL_ATTR_PASSIVE) || !spellInfo->Stances))
-        return true;
-
     if (IsNeedCastSpellAtFormApply(spellInfo, form))        // SPELL_ATTR_PASSIVE | SPELL_ATTR_DO_NOT_DISPLAY spells
         return true;                                        // all stance req. cases, not have auarastate cases
 
+    // a passive spell, even one flagged to be cast when learned, needs the form and aura state checks below
     if (!spellInfo->HasAttribute(SPELL_ATTR_PASSIVE))
-        return false;
+        return spellInfo->HasAttribute(SPELL_ATTR_EX_CAST_WHEN_LEARNED);
 
     // note: form passives activated with shapeshift spells be implemented by HandleShapeshiftBoosts instead of spell_learn_spell
     // talent dependent passives activated at form apply have proper stance data
@@ -18531,7 +18528,10 @@ void Player::BeforeVisibilityDestroy(Creature* creature)
 {
     if (creature->IsInCombat() && IsInCombat())
     {
-        if (!creature->GetMap()->IsDungeon() && !creature->IsCombatOnlyStealth() && creature->getThreatManager().HasThreat(this, true))
+        // out of dungeons a player who loses sight of a creature leaves its threat list, unless the creature is under
+        // stealth or invisibility, as it keeps fighting unseen
+        bool hiddenByItself = creature->HasStealthAura() || creature->HasInvisibilityAura();
+        if (!creature->GetMap()->IsDungeon() && !hiddenByItself && creature->getThreatManager().HasThreat(this, true))
             getHostileRefManager().deleteReference(creature);
     }
     if (GetPetGuid() == creature->GetObjectGuid() && static_cast<Creature*>(creature)->IsPet())

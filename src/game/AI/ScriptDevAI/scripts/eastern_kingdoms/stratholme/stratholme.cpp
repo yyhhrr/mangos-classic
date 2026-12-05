@@ -81,6 +81,12 @@ void instance_stratholme::DoOpenSlaughterhouseDoor(bool open)
         door->SetGoState(open ? GO_STATE_ACTIVE : GO_STATE_READY);
 }
 
+void instance_stratholme::DoOpenElderSquarePorts(bool open)
+{
+    DoUseOpenableObject(GO_PORT_ELDERS, open);
+    DoUseOpenableObject(GO_PORT_ELDERS_2, open);
+}
+
 bool instance_stratholme::StartSlaughterSquare()
 {
     bool ready = m_auiEncounter[1] == SPECIAL && m_auiEncounter[2] == SPECIAL && m_auiEncounter[3] == SPECIAL;
@@ -539,6 +545,10 @@ void instance_stratholme::OnCreatureEnterCombat(Creature* creature)
         case NPC_NERUBENKAN: SetData(TYPE_NERUB, IN_PROGRESS); break;
         case NPC_MALEKI_THE_PALLID: SetData(TYPE_PALLID, IN_PROGRESS); break;
         case NPC_BARON: SetData(TYPE_BARON, IN_PROGRESS); break;
+        case NPC_BARTHILAS:
+            if (GetData(TYPE_BARTHILAS_RUN) == NOT_STARTED)
+                DoOpenElderSquarePorts(false);
+            break;
         case NPC_ABOM_BILE: case NPC_ABOM_VENOM:
             if (creature->HasStaticDBSpawnData() && m_abomExpected.count(creature->GetDbGuid())) SetData(TYPE_RAMSTEIN, SPECIAL);
             break;
@@ -565,6 +575,7 @@ void instance_stratholme::OnCreatureEvade(Creature* creature)
         case NPC_NERUBENKAN: SetData(TYPE_NERUB, FAIL); break;
         case NPC_MALEKI_THE_PALLID: SetData(TYPE_PALLID, FAIL); break;
         case NPC_BARON: SetData(TYPE_BARON, FAIL); break;
+        case NPC_BARTHILAS: DoOpenElderSquarePorts(true); break;
         case NPC_ABOM_BILE: case NPC_ABOM_VENOM:
             if (!m_slaughterPhase) SetData(TYPE_RAMSTEIN, FAIL);
             break;
@@ -600,6 +611,7 @@ void instance_stratholme::OnCreatureDeath(Creature* creature)
         case NPC_MALEKI_THE_PALLID: SetData(TYPE_PALLID, DONE);   break;
         case NPC_NERUBENKAN:        SetData(TYPE_NERUB, DONE);    break;
         case NPC_BARON:             SetData(TYPE_BARON, DONE);    break;
+        case NPC_BARTHILAS:         DoOpenElderSquarePorts(true); break;
 
         case NPC_AURIUS:
             DoScriptText(SAY_AURIUS_DEATH, creature);

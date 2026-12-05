@@ -741,23 +741,26 @@ void Unit::SendHeartBeat()
     SendMessageToSet(data, true);
 }
 
+void Unit::SetMoveRootFlags(bool state)
+{
+    if (state)
+    {
+        m_movementInfo.RemoveMovementFlag(movementFlagsMask);
+        m_movementInfo.AddMovementFlag(MOVEFLAG_ROOT);
+    }
+    else
+        m_movementInfo.RemoveMovementFlag(MOVEFLAG_ROOT);
+
+    m_movementInfo.stime = World::GetCurrentMSTime(); // mark latest root change
+}
+
 void Unit::SendMoveRoot(bool state, bool broadcastOnly)
 {
     const Player* client = GetClientControlling();
 
     // Apply flags in-place when unit currently is not controlled by a player
     if (!client && !broadcastOnly)
-    {
-        if (state)
-        {
-            m_movementInfo.RemoveMovementFlag(movementFlagsMask);
-            m_movementInfo.AddMovementFlag(MOVEFLAG_ROOT);
-        }
-        else
-            m_movementInfo.RemoveMovementFlag(MOVEFLAG_ROOT);
-
-        m_movementInfo.stime = World::GetCurrentMSTime(); // mark latest root change
-    }
+        SetMoveRootFlags(state);
 
     if (!IsInWorld())
         return;
@@ -1349,13 +1352,6 @@ void Unit::JustKilledCreature(Unit* killer, Creature* victim, Player* responsibl
 {
     victim->m_deathState = DEAD; // so that IsAlive, IsDead return expected results in the called hooks of JustKilledCreature
     // must be used only shortly before SetDeathState(JUST_DIED) and only for Creatures or Pets
-
-    // some critters required for quests (need normal entry instead possible heroic in any cases)
-    if (killer && victim->GetCreatureType() == CREATURE_TYPE_CRITTER && killer->GetTypeId() == TYPEID_PLAYER)
-    {
-        if (CreatureInfo const* normalInfo = ObjectMgr::GetCreatureTemplate(victim->GetEntry()))
-            static_cast<Player*>(killer)->KilledMonster(normalInfo, victim);
-    }
 
     // Interrupt channeling spellInfo when a Possessed Summoned is killed
     SpellEntry const* spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(victim->GetUInt32Value(UNIT_CREATED_BY_SPELL));
@@ -7101,7 +7097,8 @@ int32 Unit::SpellBonusWithCoeffs(SpellEntry const* spellProto, SpellEffectIndex 
 
     if (benefit)
     {
-        float LvlPenalty = CalculateLevelPenalty(spellProto);
+        // table coefficients already include the penalty of spells below level 20
+        float LvlPenalty = spellProto->effectBonusCoefficient[effectIndex] > 0 ? 1.0f : CalculateLevelPenalty(spellProto);
 
         // Spellmod SpellDamage
         if (coeff) // If something has 0 coeff to begin with, do not add spellmod
@@ -11107,13 +11104,14 @@ class UnitVisitObjectsInRangeNotifyEvent : public BasicEvent
                 MaNGOS::CreatureVisitObjectsNotifier notify(creature);
                 Cell::VisitAllObjects(&m_owner, notify, radius);
             }
-            m_owner.FinalizeAINotifyEvent();
+            // a visit forced while this one runs stays scheduled
+            m_owner.FinalizeAINotifyEvent(this);
             return true;
         }
 
         void Abort(uint64) override
         {
-            m_owner.FinalizeAINotifyEvent();
+            m_owner.FinalizeAINotifyEvent(this);
         }
 
     private:

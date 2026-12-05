@@ -173,16 +173,26 @@ void instance_scholomance::OnCreatureRespawn(Creature* creature)
 
 void instance_scholomance::OnObjectCreate(GameObject* go)
 {
-    switch (go->GetEntry())
+    uint32 const entry = go->GetEntry();
+    for (uint32 i = 0; i < MAX_EVENTS; ++i)
+    {
+        if (entry != roomDoors[i])
+            continue;
+
+        m_goEntryGuidStore[entry] = go->GetObjectGuid();
+        // The door is not in the map's object store yet.
+        go->SetGoState(m_portals[i].active ? GO_STATE_READY : GO_STATE_ACTIVE);
+        return;
+    }
+
+    switch (entry)
     {
         case GO_VIEWING_ROOM_DOOR:
             if (GetData(TYPE_RATTLEGORE) == DONE) go->SetGoState(GO_STATE_ACTIVE);
             break;
         case GO_BRAZIER_HERALD:
-        case GO_GATE_KIRTONOS: case GO_GATE_RAS: case GO_GATE_GANDLING:
-        case GO_GATE_POLKELT: case GO_GATE_THEOLEN: case GO_GATE_MALICIA:
-        case GO_GATE_ILLUCIA: case GO_GATE_BAROV: case GO_GATE_RAVENIAN:
-            m_goEntryGuidStore[go->GetEntry()] = go->GetObjectGuid();
+        case GO_GATE_KIRTONOS: case GO_GATE_GANDLING:
+            m_goEntryGuidStore[entry] = go->GetObjectGuid();
             SyncDoors();
             break;
     }
@@ -197,10 +207,9 @@ void instance_scholomance::SetDoor(uint32 entry, bool open)
 void instance_scholomance::SyncDoors()
 {
     SetDoor(GO_GATE_KIRTONOS, GetData(TYPE_KIRTONOS) != IN_PROGRESS && !m_kirtonosTimer);
-    SetDoor(GO_GATE_RAS, GetData(TYPE_RAS_FROSTWHISPER) != IN_PROGRESS);
     SetDoor(GO_GATE_GANDLING, GetData(TYPE_GANDLING) != IN_PROGRESS);
     for (uint32 i = 0; i < MAX_EVENTS; ++i)
-        SetDoor(roomDoors[i], GetData(roomBosses[i]) != IN_PROGRESS && !m_portals[i].active);
+        SetDoor(roomDoors[i], !m_portals[i].active);
 }
 
 uint32 instance_scholomance::GetData(uint32 type) const

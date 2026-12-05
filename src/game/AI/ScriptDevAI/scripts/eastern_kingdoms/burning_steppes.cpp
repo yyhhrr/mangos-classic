@@ -254,7 +254,7 @@ struct npc_grark_lorkrubAI : public npc_escortAI, private DialogueHelper
     void FinishWaveIfReady()
     {
         const uint8 required = m_wave == 3 ? 3 : 4;
-        if (!m_wave || m_spawningWave || m_abortPending || m_waveDeaths != required || !m_waveActors.empty()) return;
+        if (!m_creature->IsAlive() || !m_wave || m_spawningWave || m_abortPending || m_waveDeaths != required || !m_waveActors.empty()) return;
         m_completedWaves = m_wave;
         m_wave = 0;
         if (m_completedWaves == 1) DoScriptText(SAY_FIRST_AMBUSH_END, m_creature);

@@ -1340,16 +1340,19 @@ void Spell::EffectDummy(SpellEffectIndex eff_idx)
             {
                 if (Item* castItem = GetCastItem())
                 {
-                    // found spelldamage coefficients of 0.381% per 0.1 speed and 15.244 per 4.0 speed
-                    // but own calculation say 0.385 gives at most one point difference to published values
-                    int32 bonusDamage = m_caster->SpellBaseDamageBonusDone(GetSpellSchoolMask(m_spellInfo))
-                                        + unitTarget->SpellBaseDamageBonusTaken(GetSpellSchoolMask(m_spellInfo));
-                    // Does Amplify Magic/Dampen Magic influence flametongue? If not, the above addition must be removed.
+                    // the attack spell adds the spell damage bonus through its bonus coefficient
+                    // ranks learned below level 20 have their own attack spell, whose bonus coefficient includes the low level penalty
+                    uint32 attackSpellId;
+                    switch (m_spellInfo->Id)
+                    {
+                        case 8026: attackSpellId = 29469; break;    // Rank 1
+                        case 8028: attackSpellId = 29470; break;    // Rank 2
+                        default:   attackSpellId = 10444; break;
+                    }
                     float weaponSpeed = float(castItem->GetProto()->Delay) / float(IN_MILLISECONDS);
-                    bonusDamage = m_caster->SpellBonusWithCoeffs(m_spellInfo, eff_idx, 0, bonusDamage, 0, false); // apply spell coeff
-                    int32 totalDamage = (damage * 0.01 * weaponSpeed) + bonusDamage;
+                    int32 totalDamage = damage * 0.01 * weaponSpeed;
 
-                    m_caster->CastCustomSpell(unitTarget, 10444, &totalDamage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED, castItem);
+                    m_caster->CastCustomSpell(unitTarget, attackSpellId, &totalDamage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED, castItem);
                 }
                 else
                     sLog.outError("Spell::EffectDummy: spell %i requires cast Item", m_spellInfo->Id);
@@ -4062,9 +4065,18 @@ void Spell::EffectScriptEffect(SpellEffectIndex eff_idx)
             {
                 if (!unitTarget || !unitTarget->IsAlive())
                     return;
+                // ranks learned below level 20 heal through their own spell, whose bonus coefficient includes the low level penalty
+                uint32 healSpellId;
+                switch (m_spellInfo->Id)
+                {
+                    case 635: healSpellId = 19982; break;   // Rank 1
+                    case 639: healSpellId = 19981; break;   // Rank 2
+                    case 647: healSpellId = 19980; break;   // Rank 3
+                    default:  healSpellId = 19968; break;
+                }
                 int32 heal = damage;
                 int32 spellid = m_spellInfo->Id;            // send main spell id as basepoints for not used effect
-                m_caster->CastCustomSpell(unitTarget, 19968, &heal, &spellid, nullptr, TRIGGERED_IGNORE_GCD | TRIGGERED_IGNORE_CURRENT_CASTED_SPELL | TRIGGERED_HIDE_CAST_IN_COMBAT_LOG | TRIGGERED_INSTANT_CAST);
+                m_caster->CastCustomSpell(unitTarget, healSpellId, &heal, &spellid, nullptr, TRIGGERED_IGNORE_GCD | TRIGGERED_IGNORE_CURRENT_CASTED_SPELL | TRIGGERED_HIDE_CAST_IN_COMBAT_LOG | TRIGGERED_INSTANT_CAST);
             }
             // Flash of Light
             else if (m_spellInfo->SpellIconID  == 242)

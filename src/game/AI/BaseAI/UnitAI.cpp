@@ -552,6 +552,8 @@ void UnitAI::DetectOrAttack(Unit* who)
     if (!m_unit->IsWithinLOSInMap(who, true))
         return;
 
+    // a stealthed unit seen beyond its detection distance can only raise an alert
+    bool undetected = IsBeyondStealthDetection(who);
     if (!m_unit->GetVictim() && !m_unit->IsInCombat())
     {
         if (CanTriggerStealthAlert(who, attackRadius))
@@ -559,13 +561,17 @@ void UnitAI::DetectOrAttack(Unit* who)
             m_unit->SendAIReaction(AI_REACTION_ALERT);
             m_unit->SetFacingTo(m_unit->GetAngle(who));
             m_unit->GetMotionMaster()->MoveDistract(TIME_INTERVAL_LOOK);
+            m_lastStealthAlertTime = m_unit->GetMap()->GetCurrentClockTime();
+            // the next sight check decides on the attack, even when neither unit moves until then
+            m_unit->ScheduleAINotify(World::GetRelocationAINotifyDelay(), true);
             OnStealthAlert(who);
             return;
         }
 
-        AttackStart(who);
+        if (!undetected)
+            AttackStart(who);
     }
-    else if (m_unit->GetMap()->IsDungeon())
+    else if (m_unit->GetMap()->IsDungeon() && !undetected)
         m_unit->EngageInCombatWith(who);
 }
 
@@ -576,10 +582,22 @@ bool UnitAI::CanTriggerStealthAlert(Unit* who, float /*attackRadius*/) const
     if (m_unit->hasUnitState(UNIT_STAT_CAN_NOT_REACT_OR_LOST_CONTROL))
         return false;
 
+    if (m_unit->GetMap()->GetCurrentClockTime() < m_lastStealthAlertTime + std::chrono::milliseconds(TIME_INTERVAL_STEALTH_ALERT))
+        return false;
+
     if (m_unit->hasUnitState(UNIT_STAT_DISTRACTED))
         return false;
 
-    return who->HasStealthAura() && m_unit->GetDistance(who, true, DIST_CALC_NONE) > who->GetVisibilityData().GetStealthVisibilityDistance(m_unit);
+    return who->HasStealthAura();
+}
+
+bool UnitAI::IsBeyondStealthDetection(Unit* who) const
+{
+    if (!who->HasStealthAura())
+        return false;
+
+    float detectionDistance = who->GetVisibilityData().GetStealthVisibilityDistance(m_unit);
+    return m_unit->GetDistance(who, true, DIST_CALC_NONE) > detectionDistance * detectionDistance;
 }
 
 // ////////////////////////////////////////////////////////////////////////////////////////////////

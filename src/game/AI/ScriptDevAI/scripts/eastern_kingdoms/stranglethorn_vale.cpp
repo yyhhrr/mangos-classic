@@ -144,7 +144,6 @@ struct mob_colonel_kurzenAI : public CombatAI
     void ClearVanish()
     {
         m_creature->RemoveAurasDueToSpell(SPELL_STEALTH);
-        m_creature->SetCombatOnlyStealth(false);
         m_castFailures = 0;
     }
 
@@ -173,7 +172,6 @@ struct mob_colonel_kurzenAI : public CombatAI
         {
             case KURZEN_ACTION_VANISH:
             {
-                m_creature->SetCombatOnlyStealth(true); // must be before smoke bomb
                 if (DoCastSpellIfCan(nullptr, SPELL_SMOKE_BOMB) == CAST_OK)
                 {
                     m_castFailures = 0;
@@ -182,7 +180,6 @@ struct mob_colonel_kurzenAI : public CombatAI
                 }
                 else
                 {
-                    m_creature->SetCombatOnlyStealth(false);
                     if (++m_castFailures >= 3)
                         FinishVanish();
                     else

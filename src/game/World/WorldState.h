@@ -440,7 +440,7 @@ class WorldState
         void RespawnEmeraldDragons();
 
         uint8 m_emeraldDragonsState;
-        uint32 m_emeraldDragonsTimer;
+        TimePoint m_emeraldDragonsRespawnTime;
         std::vector<uint32> m_emeraldDragonsChosenPositions;
         // These helpers require m_aqData.m_warEffortMutex to be held by the caller.
         void HandleWarEffortPhaseTransitionLocked(uint32 newPhase);

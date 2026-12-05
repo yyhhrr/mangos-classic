@@ -147,8 +147,7 @@ Creature::Creature(CreatureSubtype subtype) : Unit(),
     m_settings(this),
     m_countSpawns(false),
     m_creatureGroup(nullptr), m_imposedCooldown(false), m_delayedPetSpells(false), m_healthMultiplier(1.f), m_damageMultiplier(1.f), m_baseAP(0), m_baseRAP(0),
-    m_creatureInfo(nullptr), m_mountInfo(nullptr),
-    m_combatOnlyStealth(false)
+    m_creatureInfo(nullptr), m_mountInfo(nullptr)
 {
     m_valuesCount = UNIT_END;
 
@@ -1987,13 +1986,24 @@ void Creature::SetDeathState(DeathState s)
     if (s == JUST_ALIVED)
     {
         m_bossLootItems.clear();
-        clearUnitState(static_cast<uint32>(UNIT_STAT_ALL_STATE));
+        // The AI and the root it holds (SESSILE, scripts) outlive the respawn: every
+        // other state is cleared, and the root flags when no root remains, with no
+        // packet: clients receive the respawned creature in a create block
+        const uint32 aiRoot = hasUnitState(UNIT_STAT_AI_ROOT) ? (UNIT_STAT_AI_ROOT | UNIT_STAT_ROOT) : 0;
+        clearUnitState(static_cast<uint32>(UNIT_STAT_ALL_STATE) & ~aiRoot);
+        if (!IsImmobilizedState())
+            SetMoveRootFlags(false);
 
         Unit::SetDeathState(ALIVE);
 
         // Cleared before ResetEntry, which sets the faction and unit flags of the spawn
         if (GetTemporaryFactionFlags() & TEMPFACTION_RESTORE_RESPAWN)
             ClearTemporaryFaction();
+
+        // A respawned creature stands with no emote state, unless
+        // ResetEntry, *addon or its script gives the spawn its own
+        SetStandState(UNIT_STAND_STATE_STAND);
+        HandleEmoteState(0);
 
         SetWalk(true, true);
         ResetEntry(true);

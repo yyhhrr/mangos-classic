@@ -2351,7 +2351,7 @@ class Unit : public WorldObject
 
         void ScheduleAINotify(uint32 delay, bool forced = false);
         bool IsAINotifyScheduled() const { return m_AINotifyEvent != nullptr;}
-        void FinalizeAINotifyEvent() { m_AINotifyEvent = nullptr; }
+        void FinalizeAINotifyEvent(BasicEvent const* event) { if (m_AINotifyEvent == event) m_AINotifyEvent = nullptr; }
         void AbortAINotifyEvent();
         void OnRelocated();
 
@@ -2483,6 +2483,9 @@ class Unit : public WorldObject
         };
 
         explicit Unit();
+
+        // Root movement flags of a unit that no client controls, set in place with no packet
+        void SetMoveRootFlags(bool state);
 
         void _UpdateSpells(uint32 time);
         virtual void _UpdateAutoRepeatSpell();

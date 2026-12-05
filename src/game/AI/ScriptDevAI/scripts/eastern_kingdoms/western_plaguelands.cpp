@@ -751,6 +751,7 @@ struct npc_taelan_fordringAI: public npc_escortAI, private DialogueHelper
                 CreatureList lCavaliersInRange;
                 GetCreatureListWithEntryInGrid(lCavaliersInRange, m_creature, NPC_SCARLET_CAVALIER, 10.0f);
 
+                m_lCavalierGuids.clear();
                 uint8 index = 0;
                 for (auto* cavalier : lCavaliersInRange)
                 {
