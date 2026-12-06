@@ -488,7 +488,15 @@ struct npc_melizza_brimbuzzleAI : public npc_escortAI, private DialogueHelper
     bool m_secondAmbush = false;
     bool m_completionStarted = false;
     bool m_completed = false;
-    bool m_homeDialogue = false;
+    enum class HomeDialogueState
+    {
+        NotStarted,
+        InProgress,
+        WaitingAtEnd,
+        Finished,
+    };
+
+    HomeDialogueState m_homeDialogue = HomeDialogueState::NotStarted;
     bool m_aborted = false;
     bool m_startedText = false;
 
@@ -525,7 +533,8 @@ struct npc_melizza_brimbuzzleAI : public npc_escortAI, private DialogueHelper
         DisableDialogue();
         End();
         m_firstAmbush = m_secondAmbush = m_completionStarted = m_completed = false;
-        m_homeDialogue = m_aborted = m_startedText = false;
+        m_homeDialogue = HomeDialogueState::NotStarted;
+        m_aborted = m_startedText = false;
     }
 
     void FailQuestForPlayerAndGroup() override
@@ -558,7 +567,8 @@ struct npc_melizza_brimbuzzleAI : public npc_escortAI, private DialogueHelper
         CleanupSummons();
         DisableDialogue();
         m_firstAmbush = m_secondAmbush = m_completionStarted = m_completed = false;
-        m_homeDialogue = m_aborted = m_startedText = false;
+        m_homeDialogue = HomeDialogueState::NotStarted;
+        m_aborted = m_startedText = false;
         if (GameObject* cage = GetClosestGameObjectWithEntry(m_creature, GO_MELIZZAS_CAGE, INTERACTION_DISTANCE))
             cage->UseDoorOrButton();
     }
@@ -602,6 +612,18 @@ struct npc_melizza_brimbuzzleAI : public npc_escortAI, private DialogueHelper
             if (ScriptedInstance* instance = static_cast<ScriptedInstance*>(m_creature->GetInstanceData()))
                 return instance->GetSingleCreatureFromStorage(NPC_HORNIZZ);
         return nullptr;
+    }
+
+    void MovementInform(uint32 moveType, uint32 pointId) override
+    {
+        if (moveType >= EXTERNAL_WAYPOINT_FINISHED_LAST && HasEscortState(STATE_ESCORT_ESCORTING) && !m_aborted &&
+            (m_homeDialogue == HomeDialogueState::InProgress || m_homeDialogue == HomeDialogueState::WaitingAtEnd))
+        {
+            m_homeDialogue = HomeDialogueState::WaitingAtEnd;
+            return;
+        }
+
+        npc_escortAI::MovementInform(moveType, pointId);
     }
 
     void WaypointReached(uint32 pointId) override
@@ -654,9 +676,9 @@ struct npc_melizza_brimbuzzleAI : public npc_escortAI, private DialogueHelper
                 }
                 break;
             case 19:
-                if (m_completed && !m_homeDialogue)
+                if (m_completed && m_homeDialogue == HomeDialogueState::NotStarted)
                 {
-                    m_homeDialogue = true;
+                    m_homeDialogue = HomeDialogueState::InProgress;
                     StartNextDialogueText(POINT_ID_EVENT_COMPLETE);
                 }
                 break;
@@ -699,6 +721,14 @@ struct npc_melizza_brimbuzzleAI : public npc_escortAI, private DialogueHelper
             case NPC_MELIZZA:
                 SetEscortPaused(false);
                 break;
+            case SAY_HORNIZZ_2:
+            {
+                const bool reachedEnd = m_homeDialogue == HomeDialogueState::WaitingAtEnd;
+                m_homeDialogue = HomeDialogueState::Finished;
+                if (reachedEnd)
+                    m_creature->ForcedDespawn();
+                break;
+            }
         }
     }
 
