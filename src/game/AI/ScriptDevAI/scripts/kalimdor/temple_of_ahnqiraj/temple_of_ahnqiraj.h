@@ -91,6 +91,10 @@ enum
 
     NPC_QIRAJI_SCARAB           = 15316,
     NPC_QIRAJI_SCORPION         = 15317,
+
+    SPELL_MUTATE_BUG            = 802,
+    SPELL_EXPLODE_BUG            = 804,
+    SPELL_VIRULENT_POISON        = 22413,
 };
 
 inline constexpr uint32 bugTrioEntries[] = { NPC_KRI, NPC_YAUJ, NPC_VEM };
@@ -129,6 +133,9 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
 
         void DoHandleTempleAreaTrigger(uint32 triggerId, Player* player);
         bool IsBugTrioDeathConsumed() const;
+        void ApplyTwinDamage(Creature& target, uint32& damage);
+        void ApplyTwinHealing(Creature& target);
+        void TrackTwinBug(Creature const& bug);
 
         const char* Save() const override { return m_strInstData.c_str(); }
         void Load(const char* chrIn) override;
@@ -144,13 +151,17 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
 
         std::set<uint32> m_bugTrioDeaths;
         GuidVector m_bugTrioSpawns;
-        bool m_bugTrioRespawnsRestored = false;
+        bool m_linkedBossRespawnsRestored = false;
         bool m_sarturaRespawnsRestored = false;
+        uint64 m_twinsHealth = 0;
+        std::set<ObjectGuid> m_twinsBugs;
 
         void RestoreDefeatedBossRespawn(Creature const& creature, uint32 encounter);
-        void RestoreBugTrioRespawns();
+        void RestoreLinkedBossRespawns();
         void ResetBugTrio();
         void UpdateSarturaReset();
+        void UpdateTwinsReset();
+        void ClearTwinBugs();
         void JustDidDialogueStep(int32 entry) override;
 };
 

@@ -32,6 +32,17 @@ EndScriptData
 namespace
 {
 constexpr uint32 SARTURA_SPAWN_GROUP = 5310010;
+constexpr uint32 twinEntries[] = { NPC_VEKNILASH, NPC_VEKLOR };
+
+uint32 OtherEmperor(uint32 entry)
+{
+    return entry == NPC_VEKLOR ? NPC_VEKNILASH : NPC_VEKLOR;
+}
+
+uint32 TwinHealthAtScale(uint64 health, uint32 scale)
+{
+    return uint32((health + scale - 1) / scale);
+}
 
 CreatureGroup* GetSarturaGroup(Map& map)
 {
@@ -81,7 +92,7 @@ void instance_temple_of_ahnqiraj::Initialize()
 
 bool instance_temple_of_ahnqiraj::IsEncounterInProgress() const
 {
-    if (GetData(TYPE_SARTURA) == FAIL)
+    if (GetData(TYPE_SARTURA) == FAIL || GetData(TYPE_TWINS) == FAIL)
         return true;
 
     for (uint32 i : m_encounter)
@@ -100,7 +111,7 @@ bool instance_temple_of_ahnqiraj::CanSpawnCreatureGroup(uint32 groupId) const
 
 void instance_temple_of_ahnqiraj::OnPlayerEnter(Player* /*player*/)
 {
-    RestoreBugTrioRespawns();
+    RestoreLinkedBossRespawns();
 
     if (!m_sarturaRespawnsRestored)
     {
@@ -184,12 +195,22 @@ void instance_temple_of_ahnqiraj::OnCreatureEvade(Creature* creature)
 {
     if (GetData(TYPE_SARTURA) == IN_PROGRESS && IsSarturaGroupMember(*creature))
         SetData(TYPE_SARTURA, FAIL);
+
+    if ((creature->GetEntry() == NPC_VEKLOR || creature->GetEntry() == NPC_VEKNILASH) &&
+        GetData(TYPE_TWINS) == IN_PROGRESS)
+        SetData(TYPE_TWINS, FAIL);
 }
 
 void instance_temple_of_ahnqiraj::OnCreatureDeath(Creature* creature)
 {
     switch (creature->GetEntry())
     {
+        case NPC_VEKNILASH:
+        case NPC_VEKLOR:
+            if (Creature* brother = GetSingleCreatureFromStorage(OtherEmperor(creature->GetEntry()), true))
+                if (!brother->IsAlive())
+                    SetData(TYPE_TWINS, DONE);
+            break;
         case NPC_SARTURA:
             if (IsSarturaGroupMember(*creature))
                 SetData(TYPE_SARTURA, DONE);
@@ -234,6 +255,8 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
     {
         case NPC_VEKLOR:
         case NPC_VEKNILASH:
+            if (creature->HasStaticDBSpawnData())
+                RestoreLinkedBossRespawns();
             if (GetData(TYPE_TWINS_INTRO) != DONE)
                 creature->SetStandState(UNIT_STAND_STATE_KNEEL);
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
@@ -257,7 +280,7 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
         case NPC_YAUJ:
         case NPC_VEM:
             if (creature->HasStaticDBSpawnData())
-                RestoreBugTrioRespawns();
+                RestoreLinkedBossRespawns();
             [[fallthrough]];
         case NPC_SARTURA:
         case NPC_MASTERS_EYE:
@@ -291,7 +314,8 @@ void instance_temple_of_ahnqiraj::OnObjectCreate(GameObject* go)
                 go->SetGoState(GO_STATE_ACTIVE);
             break;
         case GO_TWINS_ENTER_DOOR:
-            go->SetGoState(m_encounter[TYPE_HUHURAN] == DONE && m_encounter[TYPE_TWINS] != IN_PROGRESS ? GO_STATE_ACTIVE : GO_STATE_READY);
+            go->SetGoState(m_encounter[TYPE_HUHURAN] == DONE && m_encounter[TYPE_TWINS] != IN_PROGRESS &&
+                m_encounter[TYPE_TWINS] != FAIL ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case GO_TWINS_EXIT_DOOR:
             if (m_encounter[TYPE_TWINS] == DONE)
@@ -348,22 +372,30 @@ void instance_temple_of_ahnqiraj::RestoreDefeatedBossRespawn(Creature const& cre
         state->SaveCreatureRespawnTime(dbGuid, now + spawn->GetRandomRespawnTime());
 }
 
-void instance_temple_of_ahnqiraj::RestoreBugTrioRespawns()
+void instance_temple_of_ahnqiraj::RestoreLinkedBossRespawns()
 {
-    if (m_bugTrioRespawnsRestored)
+    if (m_linkedBossRespawnsRestored)
         return;
 
-    m_bugTrioRespawnsRestored = true;
-    // Load all three as a group. The linked spawns can check Kri's timer before Kri is created.
-    bool const completed = GetData(TYPE_BUG_TRIO) == DONE;
+    m_linkedBossRespawnsRestored = true;
+    // Linked creatures can check their master's timer before the master is created.
     MapPersistentState* state = instance->GetPersistentState();
     time_t const now = time(nullptr);
-    auto restoreRespawn = [this, state, completed, now](CreatureDataPair const& spawn)
+    auto restoreRespawn = [this, state, now](CreatureDataPair const& spawn)
     {
-        if (spawn.second.mapid != instance->GetId() ||
-            std::find(std::begin(bugTrioEntries), std::end(bugTrioEntries), spawn.second.id) == std::end(bugTrioEntries))
+        if (spawn.second.mapid != instance->GetId())
             return false;
 
+        uint32 const entry = spawn.second.id;
+        uint32 encounter;
+        if (entry == NPC_VEKLOR || entry == NPC_VEKNILASH)
+            encounter = TYPE_TWINS;
+        else if (entry == NPC_KRI || entry == NPC_YAUJ || entry == NPC_VEM)
+            encounter = TYPE_BUG_TRIO;
+        else
+            return false;
+
+        bool const completed = GetData(encounter) == DONE;
         time_t const respawn = state->GetCreatureRespawnTime(spawn.first);
         if (completed && respawn <= now)
             // The completion save may have reached the database before the final death timer.
@@ -422,6 +454,99 @@ void instance_temple_of_ahnqiraj::UpdateSarturaReset()
     SetData(TYPE_SARTURA, NOT_STARTED);
 }
 
+void instance_temple_of_ahnqiraj::ApplyTwinDamage(Creature& target, uint32& damage)
+{
+    if (GetData(TYPE_TWINS) == FAIL || GetData(TYPE_TWINS) == DONE)
+    {
+        damage = 0;
+        return;
+    }
+
+    Creature* brother = GetSingleCreatureFromStorage(OtherEmperor(target.GetEntry()));
+    if (!damage || !brother || !brother->IsAlive())
+        return;
+
+    // One point on either emperor is worth the other's maximum health in the shared pool.
+    // Keep that precision across hits and only round when displaying each emperor's health.
+    uint32 const scale = brother->GetMaxHealth();
+    if (!m_twinsHealth)
+        m_twinsHealth = uint64(target.GetHealth()) * scale;
+
+    uint64 const loss = uint64(damage) * scale;
+    if (loss >= m_twinsHealth)
+    {
+        m_twinsHealth = 0;
+        damage = std::max(damage, target.GetHealth());
+        return;
+    }
+
+    m_twinsHealth -= loss;
+    uint32 const remaining = TwinHealthAtScale(m_twinsHealth, scale);
+    damage = target.GetHealth() - std::min(target.GetHealth(), remaining);
+    brother->SetHealth(TwinHealthAtScale(m_twinsHealth, target.GetMaxHealth()));
+}
+
+void instance_temple_of_ahnqiraj::ApplyTwinHealing(Creature& target)
+{
+    if (!m_twinsHealth || GetData(TYPE_TWINS) != IN_PROGRESS)
+        return;
+
+    Creature* brother = GetSingleCreatureFromStorage(OtherEmperor(target.GetEntry()));
+    if (!brother || !brother->IsAlive())
+        return;
+
+    uint32 const scale = brother->GetMaxHealth();
+    uint32 const before = TwinHealthAtScale(m_twinsHealth, scale);
+    if (target.GetHealth() <= before)
+        return;
+
+    uint64 const capacity = uint64(target.GetMaxHealth()) * scale;
+    m_twinsHealth = target.GetHealth() == target.GetMaxHealth() ? capacity :
+        m_twinsHealth + uint64(target.GetHealth() - before) * scale;
+    target.SetHealth(TwinHealthAtScale(m_twinsHealth, scale));
+    brother->SetHealth(TwinHealthAtScale(m_twinsHealth, target.GetMaxHealth()));
+}
+
+void instance_temple_of_ahnqiraj::TrackTwinBug(Creature const& bug)
+{
+    m_twinsBugs.insert(bug.GetObjectGuid());
+}
+
+void instance_temple_of_ahnqiraj::ClearTwinBugs()
+{
+    for (ObjectGuid guid : m_twinsBugs)
+    {
+        if (Creature* bug = instance->GetCreature(guid))
+        {
+            bug->RemoveAurasDueToSpell(SPELL_MUTATE_BUG);
+            bug->RemoveAurasDueToSpell(SPELL_EXPLODE_BUG);
+        }
+    }
+    m_twinsBugs.clear();
+}
+
+void instance_temple_of_ahnqiraj::UpdateTwinsReset()
+{
+    if (GetData(TYPE_TWINS) != FAIL)
+        return;
+
+    bool returningHome = false;
+    for (uint32 entry : twinEntries)
+    {
+        if (Creature* boss = GetSingleCreatureFromStorage(entry, true))
+        {
+            if (!boss->IsAlive())
+                boss->Respawn();
+            else if (boss->IsInCombat() && !boss->GetCombatManager().IsEvadingHome())
+                boss->AI()->EnterEvadeMode();
+            returningHome |= boss->GetCombatManager().IsEvadingHome();
+        }
+    }
+
+    if (!returningHome)
+        SetData(TYPE_TWINS, NOT_STARTED);
+}
+
 void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
 {
     switch (type)
@@ -459,18 +584,23 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
             if (m_encounter[type] == DONE || m_encounter[type] == data)
                 return;
             m_encounter[type] = data;
-            if (data == DONE && m_encounter[TYPE_TWINS] != IN_PROGRESS)
+            if (data == DONE && m_encounter[TYPE_TWINS] != IN_PROGRESS && m_encounter[TYPE_TWINS] != FAIL)
                 DoUseOpenableObject(GO_TWINS_ENTER_DOOR, true);
             break;
         case TYPE_TWINS:
-            // Either of the twins can set data, so return to avoid double changing
-            if (m_encounter[type] ==  data)
+            if (m_encounter[type] == DONE || m_encounter[type] == data ||
+                (m_encounter[type] == FAIL && data == IN_PROGRESS))
                 return;
 
             m_encounter[type] = data;
-            DoUseOpenableObject(GO_TWINS_ENTER_DOOR, m_encounter[TYPE_HUHURAN] == DONE && data != IN_PROGRESS);
+            DoUseOpenableObject(GO_TWINS_ENTER_DOOR, m_encounter[TYPE_HUHURAN] == DONE && data != IN_PROGRESS && data != FAIL);
+            if (data == FAIL || data == DONE)
+            {
+                m_twinsHealth = 0;
+                ClearTwinBugs();
+            }
             if (data == DONE)
-                DoUseDoorOrButton(GO_TWINS_EXIT_DOOR);
+                DoUseOpenableObject(GO_TWINS_EXIT_DOOR, true);
             break;
         case TYPE_OURO:
             switch (data)
@@ -555,6 +685,8 @@ void instance_temple_of_ahnqiraj::Load(const char* chrIn)
 
     if (GetData(TYPE_SARTURA) == FAIL)
         m_encounter[TYPE_SARTURA] = NOT_STARTED;
+    if (GetData(TYPE_TWINS) == FAIL)
+        m_encounter[TYPE_TWINS] = NOT_STARTED;
 
     OUT_LOAD_INST_DATA_COMPLETE;
 }
@@ -571,6 +703,7 @@ void instance_temple_of_ahnqiraj::Update(uint32 diff)
 {
     DialogueUpdate(diff);
     UpdateSarturaReset();
+    UpdateTwinsReset();
 
     if (GetData(TYPE_SKERAM) == NOT_STARTED)
     {
