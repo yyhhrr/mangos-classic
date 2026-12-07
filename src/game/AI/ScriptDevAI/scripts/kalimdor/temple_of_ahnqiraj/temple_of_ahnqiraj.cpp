@@ -243,8 +243,13 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
             if (creature->GetSpawnerGuid().IsEmpty())
                 m_npcEntryGuidStore[NPC_SKERAM] = creature->GetObjectGuid();
             break;
+        case NPC_VISCIDUS:
+            m_npcEntryGuidStore[NPC_VISCIDUS] = creature->GetObjectGuid();
+            [[fallthrough]];
         case NPC_FANKRISS:
-            if (GetData(TYPE_FANKRISS) == DONE)
+        {
+            uint32 const encounter = creature->GetEntry() == NPC_VISCIDUS ? TYPE_VISCIDUS : TYPE_FANKRISS;
+            if (creature->HasStaticDBSpawnData() && GetData(encounter) == DONE)
             {
                 uint32 const dbGuid = creature->GetDbGuid();
                 CreatureData const* spawn = sObjectMgr.GetCreatureData(dbGuid);
@@ -255,6 +260,7 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
                     state->SaveCreatureRespawnTime(dbGuid, now + spawn->GetRandomRespawnTime());
             }
             break;
+        }
         case NPC_KRI:
         case NPC_YAUJ:
         case NPC_VEM:
@@ -265,7 +271,6 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
         case NPC_MASTERS_EYE:
         case NPC_OURO_SPAWNER:
         case NPC_CTHUN:
-        case NPC_VISCIDUS:
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
             break;
         case NPC_POISON_CLOUD:
@@ -441,6 +446,8 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
             m_encounter[type] = data;
             break;
         case TYPE_VISCIDUS:
+            if (m_encounter[type] == DONE || m_encounter[type] == data)
+                return;
             m_encounter[type] = data;
             break;
         case TYPE_HUHURAN:

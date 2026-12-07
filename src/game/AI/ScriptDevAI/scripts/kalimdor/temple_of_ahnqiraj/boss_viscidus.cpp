@@ -17,7 +17,7 @@
 /* ScriptData
 SDName: Boss_Viscidus
 SD%Complete: 95
-SDComment: Viscidus globs miss their speed update while they move to the center.
+SDComment:
 SDCategory: Temple of Ahn'Qiraj
 EndScriptData
 
@@ -41,7 +41,7 @@ enum
     // Timer spells
     SPELL_POISON_SHOCK          = 25993,
     SPELL_POISONBOLT_VOLLEY     = 25991,
-    SPELL_TOXIN                 = 26575,                    // Triggers toxin cloud - 25989
+    SPELL_TOXIN_CLOUD           = 25989,
 
     // Debuffs gained by the boss on frost damage
     SPELL_VISCIDUS_SLOWED       = 26034,
@@ -65,9 +65,7 @@ enum
     SPELL_VISCIDUS_SHRINKS_2    = 27934,
     SPELL_DESPAWN_GLOBS         = 26608,
     SPELL_VISCIDUS_GROWS        = 25897,
-
-//    SPELL_VISCIDUS_TELEPORT     = 25904,                    // Unknown usage
-    SPELL_SUMMON_TRIGGER        = 26564,                    // summons 15992
+    SPELL_GLOB_SPEED            = 26633,
 
     // Spell for Toxic Slime (green poisonous clouds)
     SPELL_SUMMON_TOXIC_SLIME    = 26584,
@@ -80,8 +78,10 @@ enum
     SPELL_INVIS_STALKER         = 27933,
 
     NPC_GLOB_OF_VISCIDUS        = 15667,
+    NPC_TOXIC_SLIME             = 15925,
 
     MAX_VISCIDUS_GLOBS          = 20,                       // there are 20 summoned globs; each glob = 5% hp
+    POINT_REJOIN                = 1,
 
     // hitcounts
     HITCOUNT_SLOW               = 100,
@@ -105,6 +105,11 @@ static const uint32 auiGlobSummonSpells[MAX_VISCIDUS_GLOBS] = { 25865, 25866, 25
 
 static const Position resetPoint = { -7992.0f, 1041.0f, -23.84f, 0.0 };
 
+static uint32 GetViscidusGlobCount(Unit const& target)
+{
+    return static_cast<uint32>(std::min<uint64>(MAX_VISCIDUS_GLOBS, uint64(target.GetHealth()) * MAX_VISCIDUS_GLOBS / target.GetMaxHealth()));
+}
+
 enum ViscidusActions
 {
     VISCIDUS_TOXIN,
@@ -113,6 +118,8 @@ enum ViscidusActions
     VISCIDUS_ACTION_MAX,
     VISCIDUS_EXPLODE,
     VISCIDUS_REJOIN,
+    VISCIDUS_ACCELERATE_GLOBS,
+    VISCIDUS_GLOB_TIMEOUT,
 };
 
 struct boss_viscidusAI : public CombatAI
@@ -124,6 +131,8 @@ struct boss_viscidusAI : public CombatAI
         AddCombatAction(VISCIDUS_POISON_BOLT_VOLLEY, 10000, 15000);
         AddCustomAction(VISCIDUS_EXPLODE, true, [&]() { HandleExplode(); }, TIMER_COMBAT_COMBAT);
         AddCustomAction(VISCIDUS_REJOIN, true, [&]() { HandleRejoin(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(VISCIDUS_ACCELERATE_GLOBS, true, [&]() { AccelerateGlobs(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(VISCIDUS_GLOB_TIMEOUT, true, [&]() { FinishGlobPhase(); }, TIMER_COMBAT_COMBAT);
         m_creature->GetCombatManager().SetLeashingCheck([&](Unit* /*unit*/, float /*x*/, float /*y*/, float /*z*/) -> bool
         {
             return m_creature->GetDistance(resetPoint.x, resetPoint.y, resetPoint.z, DIST_CALC_COMBAT_REACH) < 10.0f;
@@ -136,15 +145,19 @@ struct boss_viscidusAI : public CombatAI
 
     uint32 m_hitCount;
 
-    GuidList m_lGlobesGuidList;
-    uint8 m_aliveGlobs;
+    GuidSet m_activeGlobs;
+    GuidSet m_toxicSlimes;
+    uint32 m_healthBeforeExplosion = 0;
+    uint32 m_expectedGlobs = 0;
+    uint32 m_summonedGlobs = 0;
+    uint32 m_killedGlobs = 0;
+    bool m_waitingForGlobs = false;
 
     void Reset() override
     {
         CombatAI::Reset();
         m_phase    = PHASE_NORMAL;
         m_hitCount = 0;
-        m_aliveGlobs = 0;
 
         SetDeathPrevention(true);
     }
@@ -163,64 +176,97 @@ struct boss_viscidusAI : public CombatAI
         if (m_instance)
             m_instance->SetData(TYPE_VISCIDUS, FAIL);
 
-        DoCastSpellIfCan(m_creature, SPELL_DESPAWN_GLOBS, CAST_TRIGGERED);
-        DoCastSpellIfCan(m_creature, SPELL_DESPAWN_TOXIC_SLIMES, CAST_TRIGGERED);
-
+        CleanupSummons();
         CombatAI::EnterEvadeMode();
     }
 
     void JustDied(Unit* /*killer*/) override
     {
+        CleanupSummons();
         if (m_instance)
             m_instance->SetData(TYPE_VISCIDUS, DONE);
     }
 
+    void DespawnGlobs()
+    {
+        GuidSet activeGlobs;
+        activeGlobs.swap(m_activeGlobs);
+        for (ObjectGuid guid : activeGlobs)
+            if (Creature* glob = m_creature->GetMap()->GetCreature(guid))
+                glob->ForcedDespawn();
+    }
+
+    void CleanupSummons()
+    {
+        DisableTimer(VISCIDUS_EXPLODE);
+        DisableTimer(VISCIDUS_REJOIN);
+        DisableTimer(VISCIDUS_ACCELERATE_GLOBS);
+        DisableTimer(VISCIDUS_GLOB_TIMEOUT);
+        DespawnGlobs();
+        for (ObjectGuid guid : m_toxicSlimes)
+        {
+            if (Creature* slime = m_creature->GetMap()->GetCreature(guid))
+            {
+                slime->RemoveDynObject(SPELL_TOXIN_CLOUD);
+                slime->ForcedDespawn();
+            }
+        }
+        m_toxicSlimes.clear();
+        DoCastSpellIfCan(m_creature, SPELL_DESPAWN_GLOBS, CAST_TRIGGERED);
+        DoCastSpellIfCan(m_creature, SPELL_DESPAWN_TOXIC_SLIMES, CAST_TRIGGERED);
+    }
+
     void JustSummoned(Creature* summoned) override
     {
-        if (summoned->GetEntry() == NPC_GLOB_OF_VISCIDUS)
+        if (summoned->GetEntry() == NPC_TOXIC_SLIME)
+            m_toxicSlimes.insert(summoned->GetObjectGuid());
+        else if (summoned->GetEntry() == NPC_GLOB_OF_VISCIDUS && m_phase == PHASE_EXPLODED && m_summonedGlobs < m_expectedGlobs &&
+                 m_activeGlobs.insert(summoned->GetObjectGuid()).second)
         {
+            ++m_summonedGlobs;
+            uint32 const shrink = m_summonedGlobs * (m_creature->GetMaxHealth() / MAX_VISCIDUS_GLOBS);
+            m_creature->SetHealth(std::max(1u, m_healthBeforeExplosion - shrink));
+            DoCastSpellIfCan(m_creature, SPELL_VISCIDUS_SHRINKS_2, CAST_TRIGGERED);
             summoned->AI()->SetReactState(REACT_PASSIVE);
             float x, y, z;
             m_creature->GetRespawnCoord(x, y, z);
-            summoned->GetMotionMaster()->MovePoint(1, x, y, z);
-            // Check if Glob already counted/added to list to prevent dual count due to hook being sometimes called twice
-            if (std::find(std::begin(m_lGlobesGuidList), std::end(m_lGlobesGuidList), summoned->GetObjectGuid()) == std::end(m_lGlobesGuidList))
-            {
-                ++m_aliveGlobs;
-                m_lGlobesGuidList.push_back(summoned->GetObjectGuid());
-            }
+            summoned->GetMotionMaster()->MovePoint(POINT_REJOIN, x, y, z, FORCED_MOVEMENT_RUN);
         }
     }
 
     void SummonedCreatureJustDied(Creature* summoned) override
     {
-        if (summoned->GetEntry() == NPC_GLOB_OF_VISCIDUS)
+        if (m_phase == PHASE_EXPLODED && m_activeGlobs.erase(summoned->GetObjectGuid()))
         {
-            m_lGlobesGuidList.remove(summoned->GetObjectGuid());
-            --m_aliveGlobs;
-            // Start rejoin phase for Viscidus if all Globs are dead/have reached center but check that phase is not already started due to some hooks being called twice
-            if (m_lGlobesGuidList.empty() && m_phase != PHASE_REJOIN)
-                SetPhase(PHASE_REJOIN);
+            ++m_killedGlobs;
+            CheckGlobsFinished();
         }
+    }
+
+    void SummonedCreatureDespawn(Creature* summoned) override
+    {
+        if (m_phase == PHASE_EXPLODED && m_activeGlobs.erase(summoned->GetObjectGuid()))
+            CheckGlobsFinished();
     }
 
     void SummonedMovementInform(Creature* summoned, uint32 motionType, uint32 pointId) override
     {
-        if (summoned->GetEntry() != NPC_GLOB_OF_VISCIDUS || motionType != POINT_MOTION_TYPE || !pointId)
+        if (m_phase != PHASE_EXPLODED || motionType != POINT_MOTION_TYPE || pointId != POINT_REJOIN || !summoned->IsAlive())
             return;
 
-        m_lGlobesGuidList.remove(summoned->GetObjectGuid());
-        summoned->CastSpell(m_creature, SPELL_REJOIN_VISCIDUS, TRIGGERED_OLD_TRIGGERED);
-        summoned->ForcedDespawn(1000);
+        if (!m_activeGlobs.erase(summoned->GetObjectGuid()))
+            return;
 
-        // Start rejoin phase for Viscidus if all Globs are dead/have reached center but check that phase is not already started due to some hooks being called twice
-        if (m_lGlobesGuidList.empty() && m_phase != PHASE_REJOIN)
-            SetPhase(PHASE_REJOIN);
+        summoned->CastSpell(m_creature, SPELL_REJOIN_VISCIDUS, TRIGGERED_OLD_TRIGGERED);
+        summoned->ForcedDespawn();
+
+        CheckGlobsFinished();
     }
 
     void SetPhase(uint8 phase)
     {
-        // Clean-up any potential phase aura before setting new phase
+        m_phase = phase;
+        // Removing Freeze calls back into the AI synchronously.
         m_creature->RemoveAurasDueToSpell(SPELL_VISCIDUS_SLOWED);
         m_creature->RemoveAurasDueToSpell(SPELL_VISCIDUS_SLOWED_MORE);
         m_creature->RemoveAurasDueToSpell(SPELL_VISCIDUS_FREEZE);
@@ -255,13 +301,12 @@ struct boss_viscidusAI : public CombatAI
             }
             case PHASE_EXPLODED:
             {
-                m_creature->RemoveAurasDueToSpell(SPELL_VISCIDUS_FREEZE);
-                // In case there is less than 10% HP left, Viscidus triggers suicide
                 if (m_creature->GetHealthPercent() <= 10.0f)
-                    DoCastSpellIfCan(m_creature, SPELL_VISCIDUS_SUICIDE_TRIGGER, CAST_TRIGGERED);
-                // Else, he explodes in small globs that must be destroyed
+                    SetPhase(PHASE_SUICIDE);
                 else if (DoCastSpellIfCan(m_creature, SPELL_VISCIDUS_EXPLODE, CAST_TRIGGERED|CAST_INTERRUPT_PREVIOUS) == CAST_OK)
                     ResetTimer(VISCIDUS_EXPLODE, 2 * IN_MILLISECONDS);
+                else
+                    SetPhase(PHASE_NORMAL);
                 break;
             }
             case PHASE_REJOIN:
@@ -270,8 +315,14 @@ struct boss_viscidusAI : public CombatAI
                 m_creature->RemoveAurasDueToSpell(SPELL_STUN_SELF);
                 m_creature->RemoveAurasDueToSpell(SPELL_INVIS_SELF);
 
-                auto heal = (int32)((float)m_creature->GetMaxHealth() * 0.05f * (float)(m_aliveGlobs));
-                m_creature->CastCustomSpell(m_creature, SPELL_VISCIDUS_GROWS, &heal, nullptr, nullptr, TRIGGERED_IGNORE_UNSELECTABLE_FLAG|TRIGGERED_IGNORE_UNATTACKABLE_FLAG);
+                int32 const stacks = m_summonedGlobs - m_killedGlobs;
+                if (stacks)
+                {
+                    uint32 const health = m_healthBeforeExplosion - m_killedGlobs * (m_creature->GetMaxHealth() / MAX_VISCIDUS_GLOBS);
+                    int32 const heal = health - std::min(health, m_creature->GetHealth());
+                    m_creature->CastCustomSpell(m_creature, SPELL_VISCIDUS_GROWS, &heal, &stacks, nullptr, TRIGGERED_OLD_TRIGGERED);
+                    m_creature->SetHealth(health);
+                }
                 ResetTimer(VISCIDUS_REJOIN, 1 * IN_MILLISECONDS);
                 break;
             }
@@ -280,11 +331,9 @@ struct boss_viscidusAI : public CombatAI
                 DoCastSpellIfCan(m_creature, SPELL_VISCIDUS_SUICIDE_TRIGGER, CAST_TRIGGERED);
                 break;
             }
-            // Unexpected phase requested : return before setting
             default:
-                return;
+                break;
         }
-        m_phase = phase;
     }
 
     void IncreaseHitCount()
@@ -328,12 +377,8 @@ struct boss_viscidusAI : public CombatAI
 
     void ReceiveAIEvent(AIEventType eventType, Unit* /*sender*/, Unit* /*invoker*/, uint32 /*miscValue*/) override
     {
-        if (eventType == AI_EVENT_CUSTOM_A)
+        if (eventType == AI_EVENT_CUSTOM_A && m_phase == PHASE_FROZEN)
         {
-            if (m_phase == PHASE_EXPLODED)
-                return;
-
-            // reset phase if not already exploded
             m_phase = PHASE_NORMAL;
             m_hitCount = 0;
         }
@@ -376,32 +421,64 @@ struct boss_viscidusAI : public CombatAI
 
     void HandleExplode()
     {
-        // At this point, Viscidus should play an emote like dying or exploding but this does not appear clearly in sniff (maybe a spell visual or stand state change?)
-
-        // Summon globs
-        DoCastSpellIfCan(m_creature, SPELL_SUMMON_GLOBS, CAST_TRIGGERED);
-        m_aliveGlobs = 0;
-
-        // Make invisible and stun self
+        m_healthBeforeExplosion = m_creature->GetHealth();
+        m_expectedGlobs = GetViscidusGlobCount(*m_creature);
+        m_summonedGlobs = 0;
+        m_killedGlobs = 0;
+        m_waitingForGlobs = true;
         DoCastSpellIfCan(nullptr, SPELL_INVIS_SELF, CAST_TRIGGERED);
         DoCastSpellIfCan(nullptr, SPELL_INVIS_STALKER, CAST_TRIGGERED);
         DoCastSpellIfCan(nullptr, SPELL_STUN_SELF, CAST_TRIGGERED);
-
-        // Reset hit count for normal and freezing phase
-        m_hitCount = 0;
         m_creature->RemoveAurasDueToSpell(SPELL_MEMBRANE_VISCIDUS);
         m_creature->RemoveAurasDueToSpell(SPELL_VISCIDUS_WEAKNESS);
-        m_lGlobesGuidList.clear();
 
-        DoCastSpellIfCan(m_creature, SPELL_SUMMON_GLOBS, TRIGGERED_IGNORE_GCD);
+        int32 const globCount = m_expectedGlobs;
+        if (globCount && m_creature->CastCustomSpell(m_creature, SPELL_SUMMON_GLOBS, &globCount, nullptr, nullptr,
+                                                    TRIGGERED_OLD_TRIGGERED) == SPELL_CAST_OK)
+        {
+            ResetTimer(VISCIDUS_ACCELERATE_GLOBS, 4 * IN_MILLISECONDS);
+            ResetTimer(VISCIDUS_GLOB_TIMEOUT, 2 * MINUTE * IN_MILLISECONDS);
+        }
+        else
+            FinishGlobPhase();
+    }
+
+    void AccelerateGlobs()
+    {
+        m_waitingForGlobs = false;
+        if (m_activeGlobs.empty())
+        {
+            FinishGlobPhase();
+            return;
+        }
+
+        for (ObjectGuid guid : m_activeGlobs)
+            if (Creature* glob = m_creature->GetMap()->GetCreature(guid))
+                glob->CastSpell(nullptr, SPELL_GLOB_SPEED, TRIGGERED_OLD_TRIGGERED);
+    }
+
+    void CheckGlobsFinished()
+    {
+        // Destination summons may be processed after the parent spell returns.
+        if (m_activeGlobs.empty() && (!m_waitingForGlobs || m_summonedGlobs == m_expectedGlobs))
+            FinishGlobPhase();
+    }
+
+    void FinishGlobPhase()
+    {
+        DisableTimer(VISCIDUS_ACCELERATE_GLOBS);
+        DisableTimer(VISCIDUS_GLOB_TIMEOUT);
+        // Despawned or stalled globs restore their share of health.
+        DespawnGlobs();
+        SetPhase(PHASE_REJOIN);
     }
 
     void HandleRejoin()
     {
-        if (m_aliveGlobs)
-            SetPhase(PHASE_NORMAL);
-        else
+        if (m_expectedGlobs && m_killedGlobs == m_expectedGlobs)
             SetPhase(PHASE_SUICIDE);
+        else
+            SetPhase(PHASE_NORMAL);
     }
 };
 
@@ -416,11 +493,11 @@ struct ViscidusFreeze : public AuraScript
 
     SpellAuraProcResult OnProc(Aura* aura, ProcExecutionData& procData) const override
     {
-        if (Unit* target = aura->GetTarget())
-        {
-            if (procData.attType == BASE_ATTACK || procData.attType == OFF_ATTACK)
+        if (aura->GetEffIndex() == EFFECT_INDEX_1 &&
+            (procData.procFlags & (PROC_FLAG_TAKE_MELEE_SWING | PROC_FLAG_TAKE_MELEE_ABILITY)) &&
+            (procData.procExtra & (PROC_EX_NORMAL_HIT | PROC_EX_CRITICAL_HIT)))
+            if (Unit* target = aura->GetTarget())
                 target->AI()->SendAIEvent(AI_EVENT_CUSTOM_C, target, target);
-        }
         return SPELL_AURA_PROC_OK;
     }
 };
@@ -442,9 +519,9 @@ struct SummonToxicSlime : public SpellScript
 {
     void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
-        if (!spell->GetUnitTarget())
-            return;
-        spell->GetUnitTarget()->CastSpell(nullptr, SPELL_SUMMON_TOXIC_SLIME_2, TRIGGERED_OLD_TRIGGERED);
+        if (effIdx == EFFECT_INDEX_0 && spell->GetUnitTarget())
+            spell->GetUnitTarget()->CastSpell(nullptr, SPELL_SUMMON_TOXIC_SLIME_2, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr,
+                                             spell->GetCaster()->GetObjectGuid());
     }
 };
 
@@ -486,13 +563,11 @@ struct ViscidusSummonGlobs : public SpellScript
                 return;
 
             Unit* target = spell->GetUnitTarget();
-            uint8 globeCount = floor(target->GetHealthPercent() / 5.0f);
+            int32 const snapshotCount = spell->m_currentBasePoints[EFFECT_INDEX_0];
+            uint32 const globeCount = snapshotCount > 0 ? std::min<uint32>(snapshotCount, MAX_VISCIDUS_GLOBS) : GetViscidusGlobCount(*target);
 
-            for (uint8 i = 0; i <= globeCount; ++i)
-            {
-                if (target->CastSpell(target, auiGlobSummonSpells[i], TRIGGERED_IGNORE_GCD) == SPELL_CAST_OK)
-                    target->CastSpell(target, SPELL_VISCIDUS_SHRINKS_2, TRIGGERED_IGNORE_GCD);
-            }
+            for (uint32 i = 0; i < globeCount; ++i)
+                target->CastSpell(target, auiGlobSummonSpells[i], TRIGGERED_OLD_TRIGGERED);
         }
     }
 };
@@ -507,10 +582,7 @@ struct ViscidusShrinks : public SpellScript
                 return;
 
             Unit* target = spell->GetUnitTarget();
-            target->CastSpell(target, SPELL_VISCIDUS_SHRINKS_1, TRIGGERED_IGNORE_GCD);
-            auto hpLose = uint32(0.05f * target->GetMaxHealth());
-            if (target->IsAlive() && target->GetHealth() > 1 + hpLose)
-                target->SetHealth(target->GetHealth() - hpLose);
+            target->CastSpell(target, SPELL_VISCIDUS_SHRINKS_1, TRIGGERED_OLD_TRIGGERED);
         }
     }
 };
@@ -537,8 +609,7 @@ struct ViscidusGrows : public SpellScript
                 return;
 
             Unit* target = spell->GetUnitTarget();
-            int8 stacksToRemove = (int8)((float)spell->m_currentBasePoints[0] / ((float)target->GetMaxHealth() * 0.05f));
-            for (int8 i = 0; i < stacksToRemove; ++i)
+            for (int32 i = 0; i < spell->m_currentBasePoints[EFFECT_INDEX_1]; ++i)
                 target->RemoveAuraStack(SPELL_VISCIDUS_SHRINKS_1);
         }
     }
