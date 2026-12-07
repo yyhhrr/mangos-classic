@@ -598,8 +598,7 @@ UPDATE creature_template SET ScriptName='mob_anubisath_sentinel' WHERE entry=152
 UPDATE creature_template SET ScriptName='mob_anubisath_defender' WHERE entry=15277;
 INSERT INTO scripted_areatrigger VALUES
 (4033,'at_stomach_cthun'),
-(4034,'at_stomach_cthun'),
-(4036,'at_stomach_cthun');
+(4034,'at_stomach_cthun');
 INSERT INTO scripted_event_id VALUES
 (9738,'event_cthun_reset');
 

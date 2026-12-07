@@ -35,6 +35,21 @@ constexpr uint32 SARTURA_SPAWN_GROUP = 5310010;
 constexpr uint32 twinEntries[] = { NPC_VEKNILASH, NPC_VEKLOR };
 constexpr float OURO_ROOM_RADIUS = 100.0f;
 constexpr float OURO_ROOM_HEIGHT = 14.0f;
+constexpr uint32 cthunEntries[] = { NPC_CTHUN, NPC_EYE_OF_CTHUN };
+constexpr float CTHUN_ROOM_RADIUS = 100.0f;
+constexpr float CTHUN_ROOM_HEIGHT = 25.0f;
+constexpr float CTHUN_EXIT_X = -8576.06f;
+constexpr float CTHUN_EXIT_Y = 1985.8359f;
+constexpr float CTHUN_EXIT_Z = 100.22033f;
+constexpr uint32 SPELL_PORT_OUT_STOMACH_EFFECT = 26648;
+
+bool IsInsideCthunStomach(Player const& player)
+{
+    // The stomach is underneath the encounter, with its entrance and platforms on the lower level.
+    return player.GetPositionZ() < -10.0f &&
+        player.GetPositionX() > -8610.0f && player.GetPositionX() < -8500.0f &&
+        player.GetPositionY() > 1940.0f && player.GetPositionY() < 2080.0f;
+}
 
 uint32 OtherEmperor(uint32 entry)
 {
@@ -111,7 +126,7 @@ bool instance_temple_of_ahnqiraj::CanSpawnCreatureGroup(uint32 groupId) const
     return groupId != SARTURA_SPAWN_GROUP || GetData(TYPE_SARTURA) == NOT_STARTED;
 }
 
-void instance_temple_of_ahnqiraj::OnPlayerEnter(Player* /*player*/)
+void instance_temple_of_ahnqiraj::OnPlayerEnter(Player* player)
 {
     RestoreLinkedBossRespawns();
 
@@ -123,10 +138,24 @@ void instance_temple_of_ahnqiraj::OnPlayerEnter(Player* /*player*/)
             if (CreatureGroup* group = GetSarturaGroup(*instance))
                 group->ClearRespawnTimes();
     }
+
+    if (!IsInsideCthunStomach(*player))
+    {
+        player->RemoveAurasDueToSpell(SPELL_DIGESTIVE_ACID);
+        return;
+    }
+
+    if (GetData(TYPE_CTHUN) != IN_PROGRESS || m_cthunPhase == CthunPhase::Eye || m_cthunPhase == CthunPhase::Transition)
+        ReleaseCthunStomachPlayer(*player, false);
 }
 
 void instance_temple_of_ahnqiraj::OnPlayerLeave(Player* player)
 {
+    player->RemoveAurasDueToSpell(SPELL_SUMMON_MOUTH_TENTACLE);
+    player->RemoveAurasDueToSpell(SPELL_DIGESTIVE_ACID);
+    m_cthunStomachPlayers.erase(player->GetObjectGuid());
+    m_cthunExitLaunches.erase(player->GetObjectGuid());
+
     // Remove any aura related to Temple of Ahn'Qiraj specific mounts
     for (uint32 aura : qiraji_mount_auras)
     {
@@ -265,6 +294,10 @@ void instance_temple_of_ahnqiraj::OnCreatureDespawn(Creature* creature)
             SetData(TYPE_OURO, FAIL);
     }
     m_ouroSummons.erase(guid);
+    m_cthunSummons.erase(guid);
+    if (GetData(TYPE_CTHUN) == IN_PROGRESS &&
+        ((creature->GetEntry() == NPC_EYE_OF_CTHUN && m_cthunPhase == CthunPhase::Eye) || creature->GetEntry() == NPC_CTHUN))
+        SetData(TYPE_CTHUN, FAIL);
 }
 
 void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
@@ -302,7 +335,6 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
             [[fallthrough]];
         case NPC_SARTURA:
         case NPC_MASTERS_EYE:
-        case NPC_CTHUN:
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
             break;
         case NPC_OURO_SPAWNER:
@@ -325,13 +357,24 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
                 m_bugTrioSpawns.push_back(creature->GetObjectGuid());
             break;
         case NPC_EYE_OF_CTHUN:
-            // Safeguard for C'Thun encounter in case of fight abruptly ended during phase 2
-            if (GetData(TYPE_CTHUN) != DONE)
+        case NPC_CTHUN:
+            if (creature->HasStaticDBSpawnData())
             {
-                if (!creature->IsAlive())
-                    creature->Respawn();
+                m_cthunSpawnGuids[creature->GetEntry()] = creature->GetDbGuid();
+                RestoreLinkedBossRespawns();
             }
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
+            break;
+        case NPC_CLAW_TENTACLE:
+        case NPC_EYE_TENTACLE:
+        case NPC_GIANT_CLAW_TENTACLE:
+        case NPC_GIANT_EYE_TENTACLE:
+        case NPC_FLESH_TENTACLE:
+        case NPC_TENTACLE_PORTAL:
+        case NPC_GIANT_TENTACLE_PORTAL:
+        case NPC_EXIT_TRIGGER:
+            if (GetData(TYPE_CTHUN) == IN_PROGRESS && creature->IsTemporarySummon())
+                m_cthunSummons.insert(creature->GetObjectGuid());
             break;
     }
 }
@@ -372,6 +415,18 @@ void instance_temple_of_ahnqiraj::OnCreatureRespawn(Creature* creature)
 
     switch (creature->GetEntry())
     {
+        case NPC_CLAW_TENTACLE:
+        case NPC_EYE_TENTACLE:
+        case NPC_GIANT_CLAW_TENTACLE:
+        case NPC_GIANT_EYE_TENTACLE:
+            if (GetData(TYPE_CTHUN) == IN_PROGRESS && creature->IsTemporarySummon())
+            {
+                creature->CastSpell(nullptr, SPELL_BIRTH_TENTACLE, TRIGGERED_OLD_TRIGGERED);
+                creature->SetInCombatWithZone();
+                if (Player* target = instance->GetPlayer(creature->GetSpawnerGuid()); target && IsCthunSurfacePlayer(*target))
+                    creature->AI()->AttackStart(target);
+            }
+            break;
         case NPC_QIRAJI_SCARAB:
         case NPC_QIRAJI_SCORPION:
             creature->SetCorpseDelay(5);
@@ -425,6 +480,11 @@ void instance_temple_of_ahnqiraj::RestoreLinkedBossRespawns()
             encounter = TYPE_BUG_TRIO;
         else if (entry == NPC_OURO_SPAWNER)
             encounter = TYPE_OURO;
+        else if (entry == NPC_EYE_OF_CTHUN || entry == NPC_CTHUN)
+        {
+            encounter = TYPE_CTHUN;
+            m_cthunSpawnGuids[entry] = spawn.first;
+        }
         else
             return false;
 
@@ -643,6 +703,138 @@ void instance_temple_of_ahnqiraj::UpdateOuroEncounter(uint32 diff)
     SetData(TYPE_OURO, FAIL);
 }
 
+bool instance_temple_of_ahnqiraj::IsCthunStomachPlayer(Player const& player) const
+{
+    return IsInsideCthunStomach(player) || m_cthunStomachPlayers.count(player.GetObjectGuid());
+}
+
+bool instance_temple_of_ahnqiraj::IsCthunSurfacePlayer(Player const& player) const
+{
+    return player.GetMap() == instance && player.IsAlive() && !player.IsGameMaster() &&
+        !player.IsFeigningDeathSuccessfully() && !IsCthunStomachPlayer(player) &&
+        std::abs(player.GetPositionZ() - CTHUN_EXIT_Z) <= CTHUN_ROOM_HEIGHT &&
+        player.GetDistance(CTHUN_EXIT_X, CTHUN_EXIT_Y, CTHUN_EXIT_Z, DIST_CALC_NONE) <= CTHUN_ROOM_RADIUS * CTHUN_ROOM_RADIUS;
+}
+
+Player* instance_temple_of_ahnqiraj::SelectCthunSurfacePlayer(Creature const& caster, bool requireLineOfSight) const
+{
+    std::vector<Player*> players;
+    for (auto const& reference : instance->GetPlayers())
+        if (Player* player = reference.getSource(); player && IsCthunSurfacePlayer(*player) &&
+            (!requireLineOfSight || caster.IsWithinLOSInMap(player)))
+            players.push_back(player);
+
+    return players.empty() ? nullptr : players[urand(0, players.size() - 1)];
+}
+
+void instance_temple_of_ahnqiraj::SwallowCthunPlayer(Player& player)
+{
+    if (GetData(TYPE_CTHUN) != IN_PROGRESS || m_cthunPhase != CthunPhase::Body || !IsCthunSurfacePlayer(player))
+        return;
+
+    if (player.CastSpell(nullptr, SPELL_DIGESTIVE_ACID_TELEPORT, TRIGGERED_OLD_TRIGGERED) == SPELL_CAST_OK)
+        m_cthunStomachPlayers.insert(player.GetObjectGuid());
+}
+
+void instance_temple_of_ahnqiraj::ReleaseCthunStomachPlayer(Player& player, bool launch)
+{
+    ObjectGuid const guid = player.GetObjectGuid();
+    m_cthunStomachPlayers.erase(guid);
+    player.RemoveAurasDueToSpell(SPELL_DIGESTIVE_ACID);
+
+    if (launch)
+        m_cthunExitLaunches.insert(guid);
+    player.NearTeleportTo(CTHUN_EXIT_X, CTHUN_EXIT_Y, CTHUN_EXIT_Z, frand(0.0f, 2.0f * M_PI_F));
+}
+
+void instance_temple_of_ahnqiraj::CancelCthunSwallows()
+{
+    for (auto const& reference : instance->GetPlayers())
+        if (Player* player = reference.getSource())
+            player->RemoveAurasDueToSpell(SPELL_SUMMON_MOUTH_TENTACLE);
+}
+
+void instance_temple_of_ahnqiraj::ClearCthunEncounter(bool wipe)
+{
+    CancelCthunSwallows();
+    for (auto const& reference : instance->GetPlayers())
+        if (Player* player = reference.getSource(); player && IsCthunStomachPlayer(*player))
+        {
+            ReleaseCthunStomachPlayer(*player, false);
+            if (wipe && player->IsAlive())
+                player->CastSpell(nullptr, SPELL_PORT_OUT_STOMACH_EFFECT, TRIGGERED_OLD_TRIGGERED);
+        }
+    m_cthunStomachPlayers.clear();
+    m_cthunExitLaunches.clear();
+
+    auto summons = std::move(m_cthunSummons);
+    m_cthunSummons.clear();
+    for (ObjectGuid guid : summons)
+        if (Creature* summon = instance->GetCreature(guid))
+            summon->ForcedDespawn();
+
+    if (!wipe)
+        return;
+
+    m_cthunPhase = CthunPhase::Eye;
+    for (uint32 entry : cthunEntries)
+    {
+        Creature* creature = GetSingleCreatureFromStorage(entry, true);
+        if (creature)
+        {
+            creature->SetRespawnDelay(60, true);
+            creature->ForcedDespawn();
+        }
+        if (!creature || creature->IsUsingNewSpawningSystem())
+            if (auto const spawn = m_cthunSpawnGuids.find(entry); spawn != m_cthunSpawnGuids.end())
+                instance->GetSpawnManager().RespawnCreature(spawn->second, 60);
+    }
+}
+
+void instance_temple_of_ahnqiraj::UpdateCthunEncounter(uint32 diff)
+{
+    if (GetData(TYPE_CTHUN) != IN_PROGRESS)
+        return;
+
+    if (m_cthunCheckTimer > diff)
+    {
+        m_cthunCheckTimer -= diff;
+        return;
+    }
+    m_cthunCheckTimer = 1000;
+
+    Creature* body = nullptr;
+    if (m_cthunPhase == CthunPhase::Body || m_cthunPhase == CthunPhase::Weakened)
+        body = GetSingleCreatureFromStorage(NPC_CTHUN, true);
+
+    bool surfacePlayerFound = false;
+    for (auto const& reference : instance->GetPlayers())
+    {
+        Player* player = reference.getSource();
+        if (!player)
+            continue;
+
+        if (IsCthunSurfacePlayer(*player))
+            surfacePlayerFound = true;
+
+        if (!player->IsBeingTeleported() && m_cthunExitLaunches.erase(player->GetObjectGuid()))
+            if (player->IsAlive())
+                player->KnockBackWithAngle(player->GetOrientation(), 50.0f, 15.0f); // Exit Stomach (26230).
+
+        // Wait for the teleport acknowledgement before applying an aura that is removed on transfer.
+        if (body && player->IsAlive() && !player->IsGameMaster() && !player->IsBeingTeleported() &&
+            IsInsideCthunStomach(*player))
+        {
+            m_cthunStomachPlayers.insert(player->GetObjectGuid());
+            if (!player->HasAura(SPELL_DIGESTIVE_ACID))
+                body->CastSpell(player, SPELL_DIGESTIVE_ACID, TRIGGERED_OLD_TRIGGERED | TRIGGERED_IGNORE_HIT_CALCULATION);
+        }
+    }
+
+    if (!surfacePlayerFound)
+        SetData(TYPE_CTHUN, FAIL);
+}
+
 void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
 {
     switch (type)
@@ -719,27 +911,14 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
             }
             break;
         case TYPE_CTHUN:
-            if (data == FAIL)
-            {
-                // Respawn the Eye of C'Thun when failing in phase 2
-                if (Creature* eyeOfCthun = GetSingleCreatureFromStorage(NPC_EYE_OF_CTHUN))
-                {
-                    if (eyeOfCthun->AI() && eyeOfCthun->IsInCombat())
-                        eyeOfCthun->AI()->EnterEvadeMode();
-                }
-                else
-                {
-                    auto iter = m_npcEntryGuidStore.find(NPC_EYE_OF_CTHUN);
-                    if (iter != m_npcEntryGuidStore.end())
-                        instance->GetSpawnManager().RespawnCreature(iter->second.GetCounter(), 60);
-                }
-                    
-                if (Creature* cthun = GetSingleCreatureFromStorage(NPC_CTHUN))
-                    // Reset combat
-                    if (cthun->AI() && cthun->IsInCombat())
-                        cthun->AI()->EnterEvadeMode();
-            }
+            if (m_encounter[type] == DONE || m_encounter[type] == data ||
+                ((data == FAIL || data == DONE) && m_encounter[type] != IN_PROGRESS))
+                return;
             m_encounter[type] = data;
+            if (data == FAIL || data == DONE)
+                ClearCthunEncounter(data == FAIL);
+            else if (data == IN_PROGRESS)
+                m_cthunCheckTimer = 1000;
             break;
         case TYPE_TWINS_INTRO:
             m_encounter[type] = data;
@@ -789,6 +968,8 @@ void instance_temple_of_ahnqiraj::Load(const char* chrIn)
         m_encounter[TYPE_TWINS] = NOT_STARTED;
     if (GetData(TYPE_OURO) == FAIL)
         m_encounter[TYPE_OURO] = NOT_STARTED;
+    if (GetData(TYPE_CTHUN) == FAIL)
+        m_encounter[TYPE_CTHUN] = NOT_STARTED;
 
     OUT_LOAD_INST_DATA_COMPLETE;
 }
@@ -807,6 +988,7 @@ void instance_temple_of_ahnqiraj::Update(uint32 diff)
     UpdateSarturaReset();
     UpdateTwinsReset();
     UpdateOuroEncounter(diff);
+    UpdateCthunEncounter(diff);
 
     if (GetData(TYPE_SKERAM) == NOT_STARTED)
     {

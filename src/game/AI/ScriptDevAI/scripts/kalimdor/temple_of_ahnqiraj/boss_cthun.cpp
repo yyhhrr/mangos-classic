@@ -17,7 +17,7 @@
 /* ScriptData
 SDName: Boss_Cthun
 SD%Complete: 95
-SDComment: Transform spell has some minor core issues. Digestive Acid should be handled in core. Spell to kill players in stomach on reset needs implementation.
+SDComment: Transform spell has some minor core issues.
 SDCategory: Temple of Ahn'Qiraj
 EndScriptData
 
@@ -30,9 +30,6 @@ EndScriptData
 enum
 {
     EMOTE_WEAKENED                  = 11476,
-
-    SPELL_CHECK_RESET_AURA          = 26255,
-    SPELL_RESET_ENCOUNTER           = 26257,
 
     // ***** Phase 1 ********
     SPELL_EYE_BEAM                  = 26134,
@@ -56,8 +53,6 @@ enum
     SPELL_SUMMON_EYE_TENTACLE_7     = 26150,
     SPELL_SUMMON_EYE_TENTACLE_8     = 26151,
 
-    SPELL_DESPAWN_TENTACLES         = 26399,
-
     SPELL_INVIS_AND_STEALTH_DETECT  = 18950,
 
     // ***** Phase 2 ******
@@ -73,11 +68,6 @@ enum
     SPELL_SUMMON_GIANT_HOOK_TENTACLE= 26216,                // Summon NPC 15728
     SPELL_SUMMON_MOUTH_TENTACLES_1  = 26236,                // Periodically triggers 26237 that cast 26332 on random target to summon NPC 15910
     SPELL_SUMMON_MOUTH_TENTACLES_2  = 26237,
-    SPELL_SUMMON_MOUTH_TENTACLE     = 26332,                // Summon NPC 15910 and prepare target to be teleported to stomach
-    SPELL_DIGESTIVE_ACID_TELEPORT   = 26220,                // Stomach teleport spell
-    SPELL_EXIT_STOMACH_EFFECT       = 26230,                // Complete the eject effect from the stomach towards a random location in the room
-    SPELL_PORT_OUT_STOMACH_EFFECT   = 26648,                // used to kill players inside the stomach on evade
-    SPELL_DIGESTIVE_ACID            = 26476,                // damage spell - should be handled by the map
     SPELL_EXIT_STOMACH              = 26221,                // Summon NPC 15800 that will handle the initial knockback outside the stomach through spell 26224 (EventAI)
 
     NPC_WORLD_TRIGGER               = 15384,
@@ -86,18 +76,22 @@ enum
 
     AREATRIGGER_STOMACH_1           = 4033,
     AREATRIGGER_STOMACH_2           = 4034,
-    AREATRIGGER_STOMACH_3           = 4036,
-
     MAX_FLESH_TENTACLES             = 2,
 };
 
-static const float cthunLocations[4][4] =
+static const float fleshTentaclePositions[MAX_FLESH_TENTACLES][4] =
 {
     { -8571.472f, 1990.2048f, -98.777855f, 1.01229095458984375f}, // Flesh Tentacles locations
     { -8525.083f, 1994.7125f, -98.255325f, 2.58308720588684082f},
-    { -8563.56f, 2040.69f,   -97.f,  4.9426f},          // Stomach teleport location (in)
-    { -8576.06f, 1985.8359f, 100.22033f, 6.108652f},    // Stomach eject location (out)
 };
+
+namespace
+{
+instance_temple_of_ahnqiraj* GetCthunInstance(WorldObject const* object)
+{
+    return object ? dynamic_cast<instance_temple_of_ahnqiraj*>(object->GetInstanceData()) : nullptr;
+}
+}
 
 /*######
 ## boss_eye_of_cthun
@@ -112,13 +106,13 @@ enum EyeCthunActions
 
 struct boss_eye_of_cthunAI : public CombatAI
 {
-    boss_eye_of_cthunAI(Creature* creature) : CombatAI(creature, EYECTHUN_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_eye_of_cthunAI(Creature* creature) : CombatAI(creature, EYECTHUN_ACTION_MAX), m_instance(GetCthunInstance(creature))
     {
         AddCombatAction(EYECTHUN_INIT_EYEBEAM, 1u); // immediately on first combat tick
         AddCustomAction(EYECTHUN_END_DARKGLARE, true, [&]() { HandleEndDarkGlare(); });
     }
 
-    ScriptedInstance* m_instance;
+    instance_temple_of_ahnqiraj* m_instance;
 
     uint8 m_eyeBeamCount;
 
@@ -141,42 +135,44 @@ struct boss_eye_of_cthunAI : public CombatAI
 
     void Aggro(Unit* /*who*/) override
     {
-        if (m_instance)
-            m_instance->SetData(TYPE_CTHUN, IN_PROGRESS);
+        if (!m_instance || m_instance->GetData(TYPE_CTHUN) == DONE || m_instance->GetCthunPhase() != CthunPhase::Eye)
+            return;
 
+        m_instance->SetData(TYPE_CTHUN, IN_PROGRESS);
         m_creature->SetInCombatWithZone();
         AttackClosestEnemy();
 
         // Start periodically summoning Eye and Claw (Hook) Tentacles
         DoCastSpellIfCan(nullptr, SPELL_SUMMON_EYE_TENTACLES, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT );
         DoCastSpellIfCan(nullptr, SPELL_SUMMON_HOOK_TENTACLES_1, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
-        DoCastSpellIfCan(nullptr, SPELL_CHECK_RESET_AURA, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
     }
 
     void JustDied(Unit* /*killer*/) override
     {
-        // Allow the body to begin the transition (internal 5 secs delay)
-        if (m_instance)
-        {
-            if (Creature* cthun = m_instance->GetSingleCreatureFromStorage(NPC_CTHUN))
-                m_creature->AI()->SendAIEvent(AI_EVENT_CUSTOM_A, m_creature, cthun);
-        }
+        if (!m_instance || m_instance->GetData(TYPE_CTHUN) != IN_PROGRESS || m_instance->GetCthunPhase() != CthunPhase::Eye)
+            return;
+
+        m_instance->SetCthunPhase(CthunPhase::Transition);
+        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_HOOK_TENTACLES_1);
+        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_EYE_TENTACLES);
+        if (Creature* cthun = m_instance->GetSingleCreatureFromStorage(NPC_CTHUN, true); cthun && cthun->IsAlive())
+            SendAIEvent(AI_EVENT_CUSTOM_A, m_creature, cthun);
+        else
+            m_instance->SetData(TYPE_CTHUN, FAIL);
     }
 
     void EnterEvadeMode() override
     {
-        // Despawn all tentacles and portals
-        DoCastSpellIfCan(nullptr, SPELL_DESPAWN_TENTACLES, TRIGGERED_OLD_TRIGGERED);
-
-        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_HOOK_TENTACLES_1);
-        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_EYE_TENTACLES);
-        m_creature->RemoveAurasDueToSpell(SPELL_CHECK_RESET_AURA);
-
-        m_creature->SetRespawnDelay(60, true);
-        m_creature->ForcedDespawn();
-
-        if (m_instance)
+        if (m_instance && m_instance->GetData(TYPE_CTHUN) == IN_PROGRESS && m_instance->GetCthunPhase() == CthunPhase::Eye)
             m_instance->SetData(TYPE_CTHUN, FAIL);
+        else
+            CombatAI::EnterEvadeMode();
+    }
+
+    void CorpseRemoved(uint32& respawnDelay) override
+    {
+        if (m_instance && m_instance->GetData(TYPE_CTHUN) == FAIL)
+            respawnDelay = 60;
     }
 
     void JustSummoned(Creature* summoned) override
@@ -201,7 +197,9 @@ struct boss_eye_of_cthunAI : public CombatAI
         if (m_creature->GetVictim())
             m_creature->SetTarget(m_creature->GetVictim());
 
-        AddInitialCooldowns();
+        // The initial spell-list delay only applies to the pull.
+        if (SpellEntry const* beam = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_EYE_BEAM))
+            m_creature->AddCooldown(*beam, nullptr, false, urand(2000, 3000), true);
     }
 
     void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
@@ -248,41 +246,35 @@ enum CthunActions
     CTHUN_EYETENTACLEDELAY,
     CTHUN_ACTION_MAX,
     CTHUN_EMERGE,
+    CTHUN_WEAKEN,
     CTHUN_WEAKENED_END,
 };
 
 struct boss_cthunAI : public CombatAI
 {
-    boss_cthunAI(Creature* creature) : CombatAI(creature, CTHUN_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_cthunAI(Creature* creature) : CombatAI(creature, CTHUN_ACTION_MAX), m_instance(GetCthunInstance(creature))
     {
         // There are 30 seconds offset between Giant Eye and Giant Claw Tentacles which are both on a 60 seconds period handled by periodic spells
         AddCombatAction(CTHUN_CLAWTENTACLEDELAY, 10000u);
         AddCombatAction(CTHUN_EYETENTACLEDELAY, 40000u);
         AddCustomAction(CTHUN_EMERGE, true, [&]() { HandleEmerge(); }, TIMER_ALWAYS);
-        AddCustomAction(CTHUN_WEAKENED_END, true, [&]() { HandleEndWeaken(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(CTHUN_WEAKEN, true, [&]() { HandleWeaken(); });
+        AddCustomAction(CTHUN_WEAKENED_END, true, [&]() { HandleEndWeaken(); });
         // Set active in order to be used during the instance progress
         m_creature->SetActiveObjectState(true);
     }
 
-    ScriptedInstance* m_instance;
-
-    // Global variables
-    uint8 m_fleshTentaclesKilled;
-
-    // Body Phase
-
-    GuidList m_playersInStomachList;
-
-    ObjectGuid m_stomachEnterTargetGuid;
+    instance_temple_of_ahnqiraj* m_instance;
+    std::set<ObjectGuid> m_fleshTentacles;
 
     void Reset() override
     {
         CombatAI::Reset();
 
-        m_fleshTentaclesKilled    = 0;
-
-        // Clear players in stomach
-        m_playersInStomachList.clear();
+        m_fleshTentacles.clear();
+        DisableCombatAction(CTHUN_CLAWTENTACLEDELAY);
+        DisableCombatAction(CTHUN_EYETENTACLEDELAY);
+        m_creature->RemoveAurasDueToSpell(SPELL_TRANSFORM);
 
         // Reset flags
         m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE);
@@ -293,70 +285,56 @@ struct boss_cthunAI : public CombatAI
 
     void ReceiveAIEvent(AIEventType eventType, Unit* /*sender*/, Unit* /*invoker*/, uint32 /*miscValue*/) override
     {
-        if (eventType == AI_EVENT_CUSTOM_A)
+        if (eventType == AI_EVENT_CUSTOM_A && m_instance && m_instance->GetCthunPhase() == CthunPhase::Transition)
             ResetTimer(CTHUN_EMERGE, 5000);
     }
 
     void Aggro(Unit* /*who*/) override
     {
+        if (!m_instance || m_instance->GetData(TYPE_CTHUN) != IN_PROGRESS || m_instance->GetCthunPhase() != CthunPhase::Body)
+            return;
+
         m_creature->SetInCombatWithZone();
         AttackClosestEnemy();
 
         // Start periodically summoning Eye, Giant Eye and Mouth Tentacles
         DoSpawnTentacles();
-        DoCastSpellIfCan(nullptr, SPELL_CHECK_RESET_AURA, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
     }
 
     void EnterEvadeMode() override
     {
-        // Kill any player from the stomach on evade - this is becuase C'thun cannot be soloed.
-        for (auto guid : m_playersInStomachList)
-        {
-            if (Player* player = m_creature->GetMap()->GetPlayer(guid))
-                player->CastSpell(nullptr, SPELL_PORT_OUT_STOMACH_EFFECT, TRIGGERED_OLD_TRIGGERED);
-        }
-
-        m_creature->RemoveAurasDueToSpell(SPELL_CHECK_RESET_AURA);
-        StopSpawningTentacles();
-
-        m_creature->SetRespawnDelay(60, true);
-        m_creature->ForcedDespawn();
-
-        if (m_instance)
+        if (m_instance && m_instance->GetData(TYPE_CTHUN) == IN_PROGRESS &&
+            (m_instance->GetCthunPhase() == CthunPhase::Body || m_instance->GetCthunPhase() == CthunPhase::Weakened))
             m_instance->SetData(TYPE_CTHUN, FAIL);
+        else
+            CombatAI::EnterEvadeMode();
+    }
+
+    void CorpseRemoved(uint32& respawnDelay) override
+    {
+        if (m_instance && m_instance->GetData(TYPE_CTHUN) == FAIL)
+            respawnDelay = 60;
     }
 
     void JustDied(Unit* /*killer*/) override
     {
         m_creature->SetActiveObjectState(false);
 
-        DoCastSpellIfCan(nullptr, SPELL_DESPAWN_TENTACLES, TRIGGERED_OLD_TRIGGERED);
 
-        if (m_instance)
+        if (m_instance && (m_instance->GetCthunPhase() == CthunPhase::Body || m_instance->GetCthunPhase() == CthunPhase::Weakened))
             m_instance->SetData(TYPE_CTHUN, DONE);
     }
 
     void JustSummoned(Creature* summoned) override
     {
-        switch (summoned->GetEntry())
-        {
-            case NPC_GIANT_EYE_TENTACLE:
-            case NPC_GIANT_CLAW_TENTACLE:
-                if (Unit* target = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0))
-                    summoned->AI()->AttackStart(target);
-                break;
-        }
+        if (summoned->GetEntry() == NPC_FLESH_TENTACLE)
+            m_fleshTentacles.insert(summoned->GetObjectGuid());
     }
 
     void SummonedCreatureJustDied(Creature* summoned) override
     {
-        // Handle Flesh Tentacle kill in stomach
-        if (summoned->GetEntry() == NPC_FLESH_TENTACLE)
-        {
-            ++m_fleshTentaclesKilled;
-            if (m_fleshTentaclesKilled == MAX_FLESH_TENTACLES)
-                HandleWeaken();
-        }
+        if (m_fleshTentacles.erase(summoned->GetObjectGuid()) && m_fleshTentacles.empty())
+            HandleWeaken();
     }
 
     void DoSpawnTentacles()
@@ -368,14 +346,18 @@ struct boss_cthunAI : public CombatAI
         ResetCombatAction(CTHUN_EYETENTACLEDELAY, 40000);
 
         // Flesh Tentacles inside stomach, two of them
-        m_fleshTentaclesKilled = 0;
-        for (uint8 i = 0; i < MAX_FLESH_TENTACLES; ++i)
-            m_creature->SummonCreature(NPC_FLESH_TENTACLE, cthunLocations[i][0], cthunLocations[i][1], cthunLocations[i][2], cthunLocations[i][3], TEMPSPAWN_DEAD_DESPAWN, 0);
+        for (auto const& position : fleshTentaclePositions)
+            if (!m_creature->SummonCreature(NPC_FLESH_TENTACLE, position[0], position[1], position[2], position[3], TEMPSPAWN_DEAD_DESPAWN, 0))
+            {
+                m_instance->SetData(TYPE_CTHUN, FAIL);
+                return;
+            }
     }
 
     void StopSpawningTentacles()
     {
-        // End of the tentacles everywhere. No more pleasure.
+        DisableCombatAction(CTHUN_CLAWTENTACLEDELAY);
+        DisableCombatAction(CTHUN_EYETENTACLEDELAY);
         m_creature->RemoveAurasDueToSpell(SPELL_GIANT_EYE_TENTACLES_1);
         m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_EYE_TENTACLES_P2);
         m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_GIANT_HOOKS_1);
@@ -384,46 +366,69 @@ struct boss_cthunAI : public CombatAI
 
     void HandleEmerge()
     {
+        if (!m_instance || m_instance->GetData(TYPE_CTHUN) != IN_PROGRESS || m_instance->GetCthunPhase() != CthunPhase::Transition)
+            return;
+
         // Transform and start C'Thun phase
         if (DoCastSpellIfCan(nullptr, SPELL_TRANSFORM) == CAST_OK)
         {
+            m_instance->SetCthunPhase(CthunPhase::Body);
             // Make ready for fight
             SetReactState(REACT_AGGRESSIVE);
             DoCastSpellIfCan(nullptr, SPELL_CARAPACE_CTHUN, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
             m_creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE);
             m_creature->SetInCombatWithZone();
         }
+        else
+            ResetTimer(CTHUN_EMERGE, 250);
     }
 
     void HandleWeaken()
     {
+        if (!m_instance || m_instance->GetData(TYPE_CTHUN) != IN_PROGRESS || m_instance->GetCthunPhase() != CthunPhase::Body)
+            return;
+
         if (DoCastSpellIfCan(nullptr, SPELL_CTHUN_VULNERABLE, CAST_INTERRUPT_PREVIOUS) == CAST_OK)
         {
-            m_creature->RemoveAurasDueToSpell(SPELL_CHECK_RESET_AURA);
+            m_instance->SetCthunPhase(CthunPhase::Weakened);
             m_creature->RemoveAurasDueToSpell(SPELL_CARAPACE_CTHUN);
             DoBroadcastText(EMOTE_WEAKENED, m_creature);
             StopSpawningTentacles();
+            m_instance->CancelCthunSwallows();
             ResetTimer(CTHUN_WEAKENED_END, 45 * IN_MILLISECONDS);
         }
+        else
+            ResetTimer(CTHUN_WEAKEN, 250);
     }
 
     void HandleEndWeaken()
     {
+        if (m_instance->GetData(TYPE_CTHUN) != IN_PROGRESS || m_instance->GetCthunPhase() != CthunPhase::Weakened)
+            return;
+
         // Handle carapace and tentacles respawn when the vulnerability spell expires
-        DoCastSpellIfCan(nullptr, SPELL_CARAPACE_CTHUN, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
-        DoCastSpellIfCan(nullptr, SPELL_CHECK_RESET_AURA, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
+        if (!m_creature->HasAura(SPELL_CARAPACE_CTHUN) &&
+            DoCastSpellIfCan(nullptr, SPELL_CARAPACE_CTHUN, CAST_TRIGGERED) != CAST_OK)
+        {
+            ResetTimer(CTHUN_WEAKENED_END, 250);
+            return;
+        }
+        m_instance->SetCthunPhase(CthunPhase::Body);
         DoSpawnTentacles();
     }
 
     void ExecuteAction(uint32 action) override
     {
+        if (!m_instance || m_instance->GetCthunPhase() != CthunPhase::Body)
+            return;
+
         switch (action)
         {
             case CTHUN_CLAWTENTACLEDELAY:
                 // The first Giant Claw Tentacle (at phase 2 start of after weakened state) is a single isolated cast,
                 // all after are on periodic timer through dedicated spell
                 // Check for valid player
-                if (Unit* player = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, uint32(0), SELECT_FLAG_IN_LOS | SELECT_FLAG_PLAYER))
+                if (Player* player = m_instance->SelectCthunSurfacePlayer(*m_creature))
                 {
                     player->CastSpell(nullptr, SPELL_SUMMON_GIANT_HOOK_TENTACLE, TRIGGERED_OLD_TRIGGERED);
                     // All further summons are handled in periodic spell SPELL_SUMMON_GIANT_HOOKS_1
@@ -438,7 +443,7 @@ struct boss_cthunAI : public CombatAI
                 // The first Giant Eye Tentacle (at phase 2 start of after weakened state, 30 after first Giant Claw Tentacle) is a single isolated cast,
                 // all after are on periodic timer through dedicated spell
                 // Check for valid player
-                if (Unit* player = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, uint32(0), SELECT_FLAG_IN_LOS | SELECT_FLAG_PLAYER))
+                if (Player* player = m_instance->SelectCthunSurfacePlayer(*m_creature))
                 {
                     player->CastSpell(nullptr, SPELL_SUMMON_GIANT_EYE_TENTACLE, TRIGGERED_OLD_TRIGGERED);
                     // All further summons are handled in periodic spell SPELL_GIANT_EYE_TENTACLES_1
@@ -475,30 +480,50 @@ enum
 
 enum GiantClawActions
 {
-    GIANTCLAW_CHECKTARGET,
     GIANTCLAW_ACTION_MAX,
+    GIANTCLAW_CHECKTARGET = GIANTCLAW_ACTION_MAX,
     GIANTCLAW_RUPTURE,
     GIANTCLAW_GROUND_TREMOR,
 };
 
 struct npc_giant_claw_tentacleAI : public CombatAI
 {
-    npc_giant_claw_tentacleAI(Creature* creature) : CombatAI(creature, GIANTCLAW_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    npc_giant_claw_tentacleAI(Creature* creature) : CombatAI(creature, GIANTCLAW_ACTION_MAX), m_instance(GetCthunInstance(creature))
     {
-        AddCombatAction(GIANTCLAW_CHECKTARGET, 5000u);
+        AddCustomAction(GIANTCLAW_CHECKTARGET, 5000u, [&]() { CheckMeleeTarget(); });
         AddCustomAction(GIANTCLAW_RUPTURE, 2000u, [&]() { HandleRupture(); });
         AddCustomAction(GIANTCLAW_GROUND_TREMOR, 7000u, [&]() { HandleGroundTremor(); });
     }
 
-    ScriptedInstance* m_instance;
-
-    bool m_isLookingForMeleeTarget;
+    instance_temple_of_ahnqiraj* m_instance;
+    ObjectGuid m_portalGuid;
+    ObjectGuid m_relocationTarget;
+    uint8 m_secondsWithoutMelee = 0;
 
     void Reset() override
     {
-        m_isLookingForMeleeTarget = false;
-
+        CombatAI::Reset();
+        m_secondsWithoutMelee = 0;
         m_creature->SetImmobilizedState(true);
+    }
+
+    void JustSummoned(Creature* summon) override
+    {
+        if (summon->GetEntry() == NPC_GIANT_TENTACLE_PORTAL)
+            m_portalGuid = summon->GetObjectGuid();
+        else if (summon->GetEntry() == NPC_GIANT_CLAW_TENTACLE)
+        {
+            if (Player* target = m_creature->GetMap()->GetPlayer(m_relocationTarget); target && m_instance->IsCthunSurfacePlayer(*target))
+                summon->AI()->AttackStart(target);
+            DisableTimer(GIANTCLAW_CHECKTARGET);
+            SetCombatScriptStatus(true);
+            SetMeleeEnabled(false);
+            m_creature->SetTarget(nullptr);
+            m_creature->CastSpell(nullptr, SPELL_SUBMERGE_VISUAL, TRIGGERED_OLD_TRIGGERED);
+            m_creature->ForcedDespawn(1500);
+            if (Creature* portal = m_creature->GetMap()->GetCreature(m_portalGuid))
+                portal->ForcedDespawn(1500);
+        }
     }
 
     void HandleRupture()
@@ -516,33 +541,20 @@ struct npc_giant_claw_tentacleAI : public CombatAI
         m_creature->CastSpell(nullptr, SPELL_DESPAWN_TENT_PORT, TRIGGERED_OLD_TRIGGERED);
     }
 
-    void ExecuteAction(uint32 action) override
+    void CheckMeleeTarget()
     {
-        switch (action)
+        if (!m_instance || m_instance->GetData(TYPE_CTHUN) != IN_PROGRESS)
+            return;
+
+        ResetTimer(GIANTCLAW_CHECKTARGET, 1000);
+        if (m_creature->SelectAttackingTarget(ATTACKING_TARGET_TOPAGGRO, 0, uint32(0), SELECT_FLAG_IN_MELEE_RANGE))
+            m_secondsWithoutMelee = 0;
+        else if (m_secondsWithoutMelee < 5)
+            ++m_secondsWithoutMelee;
+        else if (Player* player = m_instance->SelectCthunSurfacePlayer(*m_creature, false))
         {
-            case GIANTCLAW_CHECKTARGET:
-                // Check every second if we are tanked
-                // If not, give 5 seconds to be tanked before teleporting to a target
-                // If there is nobody in range, spawn a new tentacle at a new target location
-                if (!m_creature->SelectAttackingTarget(ATTACKING_TARGET_TOPAGGRO, 0, uint32(0), SELECT_FLAG_IN_MELEE_RANGE) && m_instance)
-                {
-                    if (m_isLookingForMeleeTarget)
-                    {
-                        m_creature->CastSpell(m_creature->GetVictim(), SPELL_TELEPORT_GIANT_HOOK_TRIGGER, TRIGGERED_OLD_TRIGGERED);
-                        m_isLookingForMeleeTarget = false;
-                        DisableCombatAction(action);
-                    }
-                    else
-                    {
-                        m_isLookingForMeleeTarget = true;
-                        ResetCombatAction(action, 5 * IN_MILLISECONDS);
-                    }
-                }
-                else
-                    ResetCombatAction(action, 1 * IN_MILLISECONDS);
-                break;
-            default:
-                break;
+            m_relocationTarget = player->GetObjectGuid();
+            m_creature->CastSpell(player, SPELL_TELEPORT_GIANT_HOOK_TRIGGER, TRIGGERED_OLD_TRIGGERED);
         }
     }
 };
@@ -553,42 +565,24 @@ struct npc_giant_claw_tentacleAI : public CombatAI
 
 bool AreaTrigger_at_stomach_cthun(Player* player, AreaTriggerEntry const* at)
 {
-    // Area trigger on the plateform at the end of C'Thun's stomach
+    instance_temple_of_ahnqiraj* instance = GetCthunInstance(player);
+    if (!instance || !player->IsAlive() || player->IsGameMaster() || !instance->IsCthunStomachPlayer(*player))
+        return false;
+
+    // The platform launches the player through the trigger at the ceiling.
     if (at->id == AREATRIGGER_STOMACH_1)
     {
-        if (player->IsGameMaster() || !player->IsAlive())
-            return false;
-
-        // Summon the Exit Trigger NPC which will knockback the player outside the stomach
         if (Creature* trigger = GetClosestCreatureWithEntry(player, NPC_WORLD_TRIGGER, 20.0f))
             trigger->CastSpell(nullptr, SPELL_EXIT_STOMACH, TRIGGERED_OLD_TRIGGERED);
-
+        else
+            player->CastSpell(nullptr, SPELL_EXIT_STOMACH, TRIGGERED_OLD_TRIGGERED);
         return true;
     }
 
     // Area trigger at the ceiling of C'Thun's stomach (exit or entrance, depending on which way the "food" is going)
     if (at->id == AREATRIGGER_STOMACH_2)
     {
-        if (player->IsGameMaster() || !player->IsAlive())
-            return false;
-
-        // Teleport player near the third area trigger
-        player->NearTeleportTo(cthunLocations[3][0], cthunLocations[3][1], cthunLocations[3][2], cthunLocations[3][3]);
-        return true;
-    }
-
-    // Area trigger located at C'Thun feet (foot?)
-    if (at->id == AREATRIGGER_STOMACH_3)
-    {
-        // We need to check for the presence of Digestive Acid aura on player so the area trigger will only activate and knockback players coming from C'Thun's stomach
-        // The knockback spell will remove the Digestive Acid aura
-        if (player->IsGameMaster() || !player->IsAlive() || !player->HasAura(SPELL_DIGESTIVE_ACID))
-            return false;
-
-        // Check for the trigger NPC that will cast the knockback spell
-        if (Creature* trigger = GetClosestCreatureWithEntry(player, NPC_WORLD_TRIGGER, 20.0f))
-            trigger->CastSpell(player, SPELL_EXIT_STOMACH_EFFECT, TRIGGERED_OLD_TRIGGERED);
-
+        instance->ReleaseCthunStomachPlayer(*player, true);
         return true;
     }
     return false;
@@ -601,6 +595,11 @@ struct PeriodicSummonEyeTrigger : public AuraScript
     {
         if (Unit* caster = aura->GetCaster())
         {
+            auto* instance = GetCthunInstance(caster);
+            CthunPhase const phase = aura->GetId() == SPELL_SUMMON_EYE_TENTACLES ? CthunPhase::Eye : CthunPhase::Body;
+            if (!instance || instance->GetData(TYPE_CTHUN) != IN_PROGRESS || instance->GetCthunPhase() != phase)
+                return;
+
             uint32 eyeTentaclesSpells[] = { SPELL_SUMMON_EYE_TENTACLE_1, SPELL_SUMMON_EYE_TENTACLE_2, SPELL_SUMMON_EYE_TENTACLE_3, SPELL_SUMMON_EYE_TENTACLE_4, SPELL_SUMMON_EYE_TENTACLE_5, SPELL_SUMMON_EYE_TENTACLE_6, SPELL_SUMMON_EYE_TENTACLE_7, SPELL_SUMMON_EYE_TENTACLE_8 };
             for (auto spellId:eyeTentaclesSpells)
                 caster->CastSpell(nullptr, spellId, TRIGGERED_OLD_TRIGGERED);
@@ -611,6 +610,14 @@ struct PeriodicSummonEyeTrigger : public AuraScript
 // 26217, 26237, 26398, 26767 - Summon Giant Hook Tentacles, Summon Mouth Tentacles, Summon Hook Tentacles, Summon Giant Eye Tentacles
 struct SummonCThunTentacles : public SpellScript
 {
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effIdx*/) const override
+    {
+        auto* instance = GetCthunInstance(spell->GetCaster());
+        CthunPhase const phase = spell->m_spellInfo->Id == SPELL_SUMMON_HOOK_TENTACLES_2 ? CthunPhase::Eye : CthunPhase::Body;
+        return instance && instance->GetData(TYPE_CTHUN) == IN_PROGRESS && instance->GetCthunPhase() == phase &&
+            target->IsPlayer() && instance->IsCthunSurfacePlayer(*static_cast<Player*>(target));
+    }
+
     void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
         if (effIdx == EFFECT_INDEX_0)
@@ -629,6 +636,17 @@ struct SummonCThunTentacles : public SpellScript
                 target->CastSpell(nullptr, spellId, TRIGGERED_OLD_TRIGGERED);
             }
         }
+    }
+};
+
+// The beams (including bounces) and Mind Flay only target surface players.
+struct CThunSurfaceTargets : public SpellScript
+{
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effIdx*/) const override
+    {
+        auto* instance = GetCthunInstance(spell->GetCaster());
+        Player* player = target->GetBeneficiaryPlayer();
+        return !instance || (instance->GetData(TYPE_CTHUN) == IN_PROGRESS && player && instance->IsCthunSurfacePlayer(*player));
     }
 };
 
@@ -676,61 +694,15 @@ struct HookTentacleTrigger : public SpellScript
 {
     void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
-        if (effIdx == EFFECT_INDEX_0)
-        {
-            if (Unit* caster = spell->GetCaster())
-            {
-                // Caster will need to despawn and players cannot despawn
-                if (caster->IsCreature())
-                    return;
-
-                if (Unit* target = spell->GetUnitTarget())
-                {
-                    caster->CastSpell(target, SPELL_TELEPORT_GIANT_HOOK, TRIGGERED_OLD_TRIGGERED);
-
-                    // Self kill after spawning new tentacle
-                    caster->AI()->SetCombatScriptStatus(true);
-                    caster->SetTarget(nullptr);
-                    caster->CastSpell(nullptr, SPELL_SUBMERGE_VISUAL, TRIGGERED_OLD_TRIGGERED);
-                    static_cast<Creature*>(caster)->ForcedDespawn(1500);
-                    if (Creature* portal = GetClosestCreatureWithEntry(caster, NPC_GIANT_TENTACLE_PORTAL, 5.0f))
-                        portal->ForcedDespawn(1500);
-                    return;
-                }
-            }
-        }
-    }
-};
-
-// 26230 - Exit Stomach
-struct ExitStomach : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
-    {
-        if (effIdx == EFFECT_INDEX_1)
-        {
-            if (Unit* target = spell->GetUnitTarget())
-            {
-                // Remove Digestive Acid aura when player is ejected from C'Thun's stomach
-                if (target->HasAura(SPELL_DIGESTIVE_ACID))
-                    target->RemoveAurasDueToSpell(SPELL_DIGESTIVE_ACID);
-                return;
-            }
-        }
-    }
-};
-
-// 26256 - Check Reset
-struct CheckReset : public SpellScript
-{
-    void OnSuccessfulFinish(Spell* spell) const override
-    {
-        // If we have at least one target, do nothing
-        if (Unit* target = spell->GetUnitTarget())
+        Unit* caster = spell->GetCaster();
+        Unit* target = spell->GetUnitTarget();
+        if (effIdx != EFFECT_INDEX_0 || !caster || !caster->IsCreature() || caster->GetEntry() != NPC_GIANT_CLAW_TENTACLE ||
+            !target || !target->IsPlayer())
             return;
-        // Else: reset the encounter
-        if (Unit* caster = spell->GetCaster())
-            caster->CastSpell(nullptr, SPELL_RESET_ENCOUNTER, TRIGGERED_OLD_TRIGGERED);
+
+        if (auto* instance = GetCthunInstance(caster); instance && instance->GetData(TYPE_CTHUN) == IN_PROGRESS &&
+            instance->IsCthunSurfacePlayer(*static_cast<Player*>(target)))
+            caster->CastSpell(target, SPELL_TELEPORT_GIANT_HOOK, TRIGGERED_OLD_TRIGGERED);
     }
 };
 
@@ -739,14 +711,12 @@ struct CThunMouthTentacle : public AuraScript
 {
     void OnApply(Aura* aura, bool apply) const override
     {
-        if (aura->GetEffIndex() == EFFECT_INDEX_0)
-        {
-            if (Unit* target = aura->GetTarget())
-            {
-                if (!apply)
-                    target->CastSpell(nullptr, SPELL_DIGESTIVE_ACID_TELEPORT, TRIGGERED_OLD_TRIGGERED);
-            }
-        }
+        if (apply || aura->GetEffIndex() != EFFECT_INDEX_0 || aura->GetRemoveMode() != AURA_REMOVE_BY_EXPIRE)
+            return;
+
+        Unit* target = aura->GetTarget();
+        if (auto* instance = GetCthunInstance(target); instance && target->IsPlayer())
+            instance->SwallowCthunPlayer(*static_cast<Player*>(target));
     }
 };
 
@@ -755,15 +725,12 @@ struct DigestiveAcidPeriodic : public AuraScript
 {
     void OnPeriodicCalculateAmount(Aura* aura, uint32& /*amount*/) const override
     {
-        if (aura->GetEffIndex() == EFFECT_INDEX_0)
-        {
-            if (Unit* target = aura->GetTarget())
-            {
-                // On every tick of the periodic damage, a new stack of Digestive Acid is applied
-                if (Unit* caster = aura->GetCaster())
-                    caster->CastSpell(target, SPELL_DIGESTIVE_ACID, TRIGGERED_OLD_TRIGGERED);
-            }
-        }
+        Unit* target = aura->GetTarget();
+        if (auto* instance = GetCthunInstance(target); aura->GetEffIndex() == EFFECT_INDEX_0 && instance &&
+            instance->GetData(TYPE_CTHUN) == IN_PROGRESS && target->IsPlayer() &&
+            instance->IsCthunStomachPlayer(*static_cast<Player*>(target)))
+            if (Unit* caster = aura->GetCaster())
+                caster->CastSpell(target, SPELL_DIGESTIVE_ACID, TRIGGERED_OLD_TRIGGERED | TRIGGERED_IGNORE_HIT_CALCULATION);
     }
 };
 
@@ -812,42 +779,6 @@ struct BirthTentacles : public SpellScript
     }
 };
 
-// 26140 - Summon Hook Tentacle
-struct SummonHookTentacle : public SpellScript
-{
-    void OnSummon(Spell* /*spell*/, Creature* summon) const override
-    {
-        summon->CastSpell(nullptr, SPELL_BIRTH_TENTACLE, TRIGGERED_IGNORE_CURRENT_CASTED_SPELL);
-    }
-};
-
-// 26216 - Summon Giant Hook Tentacles
-struct SummonGiantHookTentacles : public SpellScript
-{
-    void OnSummon(Spell* /*spell*/, Creature* summon) const override
-    {
-        summon->CastSpell(nullptr, SPELL_BIRTH_TENTACLE, TRIGGERED_IGNORE_CURRENT_CASTED_SPELL);
-    }
-};
-
-// 26150 - Summon Eye Tentacle
-struct SummonEyeTentacle : public SpellScript
-{
-    void OnSummon(Spell* /*spell*/, Creature* summon) const override
-    {
-        summon->CastSpell(nullptr, SPELL_BIRTH_TENTACLE, TRIGGERED_IGNORE_CURRENT_CASTED_SPELL);
-    }
-};
-
-// 26768 - Summon Giant Eye Tentacles
-struct SummonGiantEyeTentacles : public SpellScript
-{
-    void OnSummon(Spell* /*spell*/, Creature* summon) const override
-    {
-        summon->CastSpell(nullptr, SPELL_BIRTH_TENTACLE, TRIGGERED_IGNORE_CURRENT_CASTED_SPELL);
-    }
-};
-
 void AddSC_boss_cthun()
 {
     Script* pNewScript = new Script;
@@ -873,8 +804,7 @@ void AddSC_boss_cthun()
     RegisterSpellScript<RotateTrigger>("spell_cthun_rotate_trigger");
     RegisterSpellScript<SummonCThunTentacles>("spell_cthun_tentacles_summon");
     RegisterSpellScript<HookTentacleTrigger>("spell_hook_tentacle_trigger");
-    RegisterSpellScript<ExitStomach>("spell_cthun_exit_stomach");
-    RegisterSpellScript<CheckReset>("spell_cthun_check_reset");
+    RegisterSpellScript<CThunSurfaceTargets>("spell_cthun_surface_targets");
     RegisterSpellScript<PeriodicSummonEyeTrigger>("spell_cthun_periodic_eye_trigger");
     RegisterSpellScript<PeriodicRotate>("spell_cthun_periodic_rotate");
     RegisterSpellScript<CThunMouthTentacle>("spell_cthun_mouth_tentacle");
@@ -882,8 +812,4 @@ void AddSC_boss_cthun()
     RegisterSpellScript<DespawnTentacles>("spell_despawn_tentacles");
     RegisterSpellScript<DespawnTentPort>("spell_despawn_tent_port");
     RegisterSpellScript<BirthTentacles>("spell_birth_tentacles");
-    RegisterSpellScript<SummonHookTentacle>("spell_summon_hook_tentacle");
-    RegisterSpellScript<SummonGiantHookTentacles>("spell_summon_giant_hook_tentacles");
-    RegisterSpellScript<SummonEyeTentacle>("spell_summon_eye_tentacle");
-    RegisterSpellScript<SummonGiantEyeTentacles>("spell_summon_giant_eye_tentacles");
 }

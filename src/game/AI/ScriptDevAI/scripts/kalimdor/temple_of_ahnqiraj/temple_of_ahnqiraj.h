@@ -110,6 +110,21 @@ static const uint32 sound_skeram_prophecy[] = { 8616, 8621, 8619, 8620, 8618 };
 // Spells from Qiraji Resonating crystal (AQ40 specific mounts)
 static const uint32 qiraji_mount_auras[] = { 25953, 26054, 26055, 26056 };
 
+enum class CthunPhase : uint8
+{
+    Eye,
+    Transition,
+    Body,
+    Weakened,
+};
+
+enum
+{
+    SPELL_SUMMON_MOUTH_TENTACLE = 26332,
+    SPELL_DIGESTIVE_ACID_TELEPORT = 26220,
+    SPELL_DIGESTIVE_ACID = 26476,
+};
+
 class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHelper
 {
     public:
@@ -143,6 +158,14 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         bool IsInsideOuroRoom(WorldObject const& object) const;
         bool IsOuroParticipant(Player const& player) const;
         void RemoveOuroBase();
+        CthunPhase GetCthunPhase() const { return m_cthunPhase; }
+        void SetCthunPhase(CthunPhase phase) { m_cthunPhase = phase; }
+        bool IsCthunSurfacePlayer(Player const& player) const;
+        bool IsCthunStomachPlayer(Player const& player) const;
+        Player* SelectCthunSurfacePlayer(Creature const& caster, bool requireLineOfSight = true) const;
+        void SwallowCthunPlayer(Player& player);
+        void ReleaseCthunStomachPlayer(Player& player, bool launch);
+        void CancelCthunSwallows();
 
         const char* Save() const override { return m_strInstData.c_str(); }
         void Load(const char* chrIn) override;
@@ -165,6 +188,12 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         ObjectGuid m_ouroBoss;
         std::set<ObjectGuid> m_ouroSummons;
         uint32 m_ouroCheckTimer = 1000;
+        CthunPhase m_cthunPhase = CthunPhase::Eye;
+        uint32 m_cthunCheckTimer = 1000;
+        std::set<ObjectGuid> m_cthunSummons;
+        std::set<ObjectGuid> m_cthunStomachPlayers;
+        std::set<ObjectGuid> m_cthunExitLaunches;
+        std::map<uint32, uint32> m_cthunSpawnGuids;
 
         void RestoreDefeatedBossRespawn(Creature const& creature, uint32 encounter);
         void RestoreLinkedBossRespawns();
@@ -174,6 +203,8 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         void ClearTwinBugs();
         void UpdateOuroEncounter(uint32 diff);
         void ClearOuroEncounter(bool despawnBoss);
+        void UpdateCthunEncounter(uint32 diff);
+        void ClearCthunEncounter(bool wipe);
         void JustDidDialogueStep(int32 entry) override;
 };
 
