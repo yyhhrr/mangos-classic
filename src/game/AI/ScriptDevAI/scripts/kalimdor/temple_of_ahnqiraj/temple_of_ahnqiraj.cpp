@@ -243,6 +243,18 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
             if (creature->GetSpawnerGuid().IsEmpty())
                 m_npcEntryGuidStore[NPC_SKERAM] = creature->GetObjectGuid();
             break;
+        case NPC_FANKRISS:
+            if (GetData(TYPE_FANKRISS) == DONE)
+            {
+                uint32 const dbGuid = creature->GetDbGuid();
+                CreatureData const* spawn = sObjectMgr.GetCreatureData(dbGuid);
+                MapPersistentState* state = instance->GetPersistentState();
+                time_t const now = time(nullptr);
+                // DONE can be saved before the creature's death timer reaches the database.
+                if (spawn && state->GetCreatureRespawnTime(dbGuid) <= now)
+                    state->SaveCreatureRespawnTime(dbGuid, now + spawn->GetRandomRespawnTime());
+            }
+            break;
         case NPC_KRI:
         case NPC_YAUJ:
         case NPC_VEM:
@@ -424,6 +436,10 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
             m_encounter[type] = data;
             break;
         case TYPE_FANKRISS:
+            if (m_encounter[type] == DONE || m_encounter[type] == data)
+                return;
+            m_encounter[type] = data;
+            break;
         case TYPE_VISCIDUS:
             m_encounter[type] = data;
             break;

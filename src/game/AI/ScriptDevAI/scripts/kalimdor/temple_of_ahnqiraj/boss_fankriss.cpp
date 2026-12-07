@@ -27,6 +27,7 @@ EndScriptData
 #include "temple_of_ahnqiraj.h"
 #include "AI/ScriptDevAI/base/CombatAI.h"
 #include "Spells/Scripts/SpellScript.h"
+#include "Spells/SpellMgr.h"
 
 enum
 {
@@ -78,14 +79,21 @@ struct boss_fankrissAI : public CombatAI
 
     std::vector<uint32> m_summonWormSpells;
 
-    ObjectGuid m_EntangleTargetGuid;
     GuidVector m_spawns;
+
+    void CleanupEncounter()
+    {
+        DespawnGuids(m_spawns);
+        for (auto const& reference : m_creature->GetMap()->GetPlayers())
+            if (Player* player = reference.getSource())
+                for (uint32 spellId : aEntangleSpells)
+                    player->RemoveAurasByCasterSpell(spellId, m_creature->GetObjectGuid());
+    }
 
     void Reset() override
     {
         CombatAI::Reset();
-        m_EntangleTargetGuid.Clear();
-        DespawnGuids(m_spawns);
+        CleanupEncounter();
         m_isInitialEntangleDone = false;
         m_wormsSpawnPerWave = urand(1, 3);  // One to three Spawn of Fankriss are spawned for each wave
         m_summonWormSpells = { SPELL_SUMMON_WORM_1, SPELL_SUMMON_WORM_2, SPELL_SUMMON_WORM_3 };
@@ -99,16 +107,19 @@ struct boss_fankrissAI : public CombatAI
         std::shuffle(m_summonWormSpells.begin(), m_summonWormSpells.end(), *GetRandomGenerator());
     }
 
-    void JustReachedHome() override
+    void EnterEvadeMode() override
     {
-        if (m_instance)
+        if (m_instance && m_instance->GetData(TYPE_FANKRISS) == IN_PROGRESS)
             m_instance->SetData(TYPE_FANKRISS, FAIL);
+        CombatAI::EnterEvadeMode();
     }
 
-    void JustDied(Unit* /*killer*/) override
+    void JustDied(Unit* killer) override
     {
+        CombatAI::JustDied(killer);
         if (m_instance)
             m_instance->SetData(TYPE_FANKRISS, DONE);
+        CleanupEncounter();
     }
 
     void JustSummoned(Creature* summoned) override
@@ -126,6 +137,32 @@ struct boss_fankrissAI : public CombatAI
     void SummonedCreatureJustDied(Creature* summoned) override
     {
         summoned->ForcedDespawn(2000);
+    }
+
+    void CompleteEntangle(Player& player, uint32 spellId)
+    {
+        if (!m_creature->IsAlive() || !m_creature->IsInCombat() || !player.IsBeingTeleportedNear())
+            return;
+
+        // The spell may miss or its teleport may be rejected. Only spawn at an accepted destination.
+        SpellTargetPosition const* position = sSpellMgr.GetSpellTargetPosition(spellId);
+        WorldLocation const& destination = player.GetTeleportDest();
+        if (!position || destination.mapid != m_creature->GetMapId() || destination.mapid != position->target_mapId ||
+            std::abs(destination.coord_x - position->target_X) > 0.1f ||
+            std::abs(destination.coord_y - position->target_Y) > 0.1f ||
+            std::abs(destination.coord_z - position->target_Z) > 1.0f)
+            return;
+
+        auto alcove = std::find(std::begin(aEntangleSpells), std::end(aEntangleSpells), spellId);
+        if (alcove == std::end(aEntangleSpells))
+            return;
+
+        bool const initial = !m_isInitialEntangleDone;
+        m_isInitialEntangleDone = true;
+        ResetCombatAction(FANKRISS_ENTANGLE, urand(25000, 55000));
+        for (size_t i = 0; i < std::size(aEntangleSpells); ++i)
+            if (initial || aEntangleSpells[i] == spellId)
+                DoCastSpellIfCan(nullptr, aSpawnHatchlingsSpells[i], CAST_TRIGGERED);
     }
 
     void ExecuteAction(uint32 action) override
@@ -159,24 +196,26 @@ struct boss_fankrissAI : public CombatAI
             }
             case FANKRISS_ENTANGLE:
             {
-                uint32 entangleIndex = urand(0, 2);
-                // Teleport and untangle one random player into one of the three alcoves
-                if (Unit* target = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, uint32(0), SELECT_FLAG_PLAYER | SELECT_FLAG_SKIP_TANK))
+                // Keep the three client spells intact. Two have self-range, so validate the
+                // encounter target here before using the scripted cast.
+                ResetCombatAction(action, 1000);
+                std::vector<Player*> targets;
+                for (HostileReference const* reference : m_creature->getThreatManager().getThreatList())
                 {
-                    if (DoCastSpellIfCan(target, aEntangleSpells[entangleIndex]) == CAST_OK)
-                    {
-                        m_EntangleTargetGuid = target->GetObjectGuid();
-                        ResetCombatAction(action, urand(25000, 55000));
-                    }
+                    Player* player = m_creature->GetMap()->GetPlayer(reference->getUnitGuid());
+                    if (!player || player == m_creature->GetVictim() || !player->IsAlive() || player->IsGameMaster() ||
+                        player->IsBeingTeleported() || m_creature->IsOfflineTarget(player) || !m_creature->CanAttack(player) ||
+                        !m_creature->IsWithinDistInMap(player, 100.0f))
+                        continue;
+
+                    float x, y, z;
+                    player->GetPosition(x, y, z);
+                    if (x >= -8180.0f && x <= -7970.0f && y >= 1100.0f && y <= 1310.0f && z >= -110.0f && z <= -70.0f)
+                        targets.push_back(player);
                 }
 
-                // At combat start, Vekniss Hatchlings are summoned in all three alcoves
-                if (!m_isInitialEntangleDone)
-                {
-                    DoCastSpellIfCan(nullptr, aSpawnHatchlingsSpells[(entangleIndex + 1) % 3], CAST_TRIGGERED);
-                    DoCastSpellIfCan(nullptr, aSpawnHatchlingsSpells[(entangleIndex + 2) % 3], CAST_TRIGGERED);
-                    m_isInitialEntangleDone = true;
-                }
+                if (!targets.empty())
+                    DoCastSpellIfCan(targets[urand(0, uint32(targets.size() - 1))], aEntangleSpells[urand(0, 2)], CAST_TRIGGERED);
                 break;
             }
         }
@@ -185,20 +224,13 @@ struct boss_fankrissAI : public CombatAI
 
 struct EntangleFankriss : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
+    void OnAfterHit(Spell* spell) const override
     {
-        if (effIdx == EFFECT_INDEX_0)
-        {
-            uint32 spellId = 0;
-            switch (spell->m_spellInfo->Id)
-            {
-                default:
-                case SPELL_ENTANGLE_1: spellId = SPELL_SPAWN_VEKNISS_HATCHLING_1; break;
-                case SPELL_ENTANGLE_2: spellId = SPELL_SPAWN_VEKNISS_HATCHLING_2; break;
-                case SPELL_ENTANGLE_3: spellId = SPELL_SPAWN_VEKNISS_HATCHLING_3; break;
-            }
-            spell->GetCaster()->CastSpell(nullptr, spellId, TRIGGERED_OLD_TRIGGERED);
-        }
+        Unit* caster = spell->GetCaster();
+        Unit* target = spell->GetUnitTarget();
+        if (caster && target && target->IsPlayer())
+            if (auto* ai = dynamic_cast<boss_fankrissAI*>(caster->AI()))
+                ai->CompleteEntangle(*static_cast<Player*>(target), spell->m_spellInfo->Id);
     }
 };
 
