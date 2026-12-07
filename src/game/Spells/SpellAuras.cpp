@@ -2551,24 +2551,6 @@ void Aura::HandleAuraModStun(bool apply, bool Real)
 
                 caster->CastSpell(target, spellInfo, TRIGGERED_OLD_TRIGGERED, nullptr, this);
             }
-            else    // Wyvern Sting for bosses
-            {
-                if (!caster)
-                    return;
-
-                switch (GetId())
-                {
-                    case 26180:     // Wyvern Sting (Princess Huhuran)
-                    {
-                        int32 natureDamage = (m_removeMode == AURA_REMOVE_BY_DISPEL) ? 3000 : 500;  // Deal 500 nature damage on spell expire but 3000 if dispelled
-                        GetCaster()->CastCustomSpell(target, 26233, &natureDamage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED);
-                        return;
-                    }
-                    default:
-                        sLog.outError("Spell selection called for unexpected original spell %u, new spell for this spell family?", GetId());
-                        return;
-                }
-            }
         }
     }
 }

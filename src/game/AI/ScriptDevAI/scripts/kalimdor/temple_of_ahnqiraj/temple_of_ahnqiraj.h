@@ -27,6 +27,7 @@ enum
     NPC_SARTURA                 = 15516,
     NPC_SARTURA_ROYAL_GUARD     = 15984,
     NPC_FANKRISS                = 15510,
+    NPC_HUHURAN                 = 15509,
     NPC_VEKLOR                  = 15276,
     NPC_VEKNILASH               = 15275,
     NPC_MASTERS_EYE             = 15963,
@@ -146,6 +147,7 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         bool m_bugTrioRespawnsRestored = false;
         bool m_sarturaRespawnsRestored = false;
 
+        void RestoreDefeatedBossRespawn(Creature const& creature, uint32 encounter);
         void RestoreBugTrioRespawns();
         void ResetBugTrio();
         void UpdateSarturaReset();

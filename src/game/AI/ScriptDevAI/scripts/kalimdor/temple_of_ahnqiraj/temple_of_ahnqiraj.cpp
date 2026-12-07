@@ -245,22 +245,14 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
             break;
         case NPC_VISCIDUS:
             m_npcEntryGuidStore[NPC_VISCIDUS] = creature->GetObjectGuid();
-            [[fallthrough]];
-        case NPC_FANKRISS:
-        {
-            uint32 const encounter = creature->GetEntry() == NPC_VISCIDUS ? TYPE_VISCIDUS : TYPE_FANKRISS;
-            if (creature->HasStaticDBSpawnData() && GetData(encounter) == DONE)
-            {
-                uint32 const dbGuid = creature->GetDbGuid();
-                CreatureData const* spawn = sObjectMgr.GetCreatureData(dbGuid);
-                MapPersistentState* state = instance->GetPersistentState();
-                time_t const now = time(nullptr);
-                // DONE can be saved before the creature's death timer reaches the database.
-                if (spawn && state->GetCreatureRespawnTime(dbGuid) <= now)
-                    state->SaveCreatureRespawnTime(dbGuid, now + spawn->GetRandomRespawnTime());
-            }
+            RestoreDefeatedBossRespawn(*creature, TYPE_VISCIDUS);
             break;
-        }
+        case NPC_FANKRISS:
+            RestoreDefeatedBossRespawn(*creature, TYPE_FANKRISS);
+            break;
+        case NPC_HUHURAN:
+            RestoreDefeatedBossRespawn(*creature, TYPE_HUHURAN);
+            break;
         case NPC_KRI:
         case NPC_YAUJ:
         case NPC_VEM:
@@ -299,8 +291,7 @@ void instance_temple_of_ahnqiraj::OnObjectCreate(GameObject* go)
                 go->SetGoState(GO_STATE_ACTIVE);
             break;
         case GO_TWINS_ENTER_DOOR:
-            if (m_encounter[TYPE_HUHURAN] == DONE)
-                go->SetGoState(GO_STATE_ACTIVE);
+            go->SetGoState(m_encounter[TYPE_HUHURAN] == DONE && m_encounter[TYPE_TWINS] != IN_PROGRESS ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case GO_TWINS_EXIT_DOOR:
             if (m_encounter[TYPE_TWINS] == DONE)
@@ -341,6 +332,20 @@ void instance_temple_of_ahnqiraj::OnCreatureRespawn(Creature* creature)
 bool instance_temple_of_ahnqiraj::IsBugTrioDeathConsumed() const
 {
     return GetData(TYPE_BUG_TRIO) == IN_PROGRESS && m_bugTrioDeaths.size() < std::size(bugTrioEntries) - 1;
+}
+
+void instance_temple_of_ahnqiraj::RestoreDefeatedBossRespawn(Creature const& creature, uint32 encounter)
+{
+    if (!creature.HasStaticDBSpawnData() || GetData(encounter) != DONE)
+        return;
+
+    uint32 const dbGuid = creature.GetDbGuid();
+    CreatureData const* spawn = sObjectMgr.GetCreatureData(dbGuid);
+    MapPersistentState* state = instance->GetPersistentState();
+    time_t const now = time(nullptr);
+    // DONE can be saved before the creature's death timer reaches the database.
+    if (spawn && state->GetCreatureRespawnTime(dbGuid) <= now)
+        state->SaveCreatureRespawnTime(dbGuid, now + spawn->GetRandomRespawnTime());
 }
 
 void instance_temple_of_ahnqiraj::RestoreBugTrioRespawns()
@@ -451,9 +456,11 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
             m_encounter[type] = data;
             break;
         case TYPE_HUHURAN:
+            if (m_encounter[type] == DONE || m_encounter[type] == data)
+                return;
             m_encounter[type] = data;
-            if (data == DONE)
-                DoUseDoorOrButton(GO_TWINS_ENTER_DOOR);
+            if (data == DONE && m_encounter[TYPE_TWINS] != IN_PROGRESS)
+                DoUseOpenableObject(GO_TWINS_ENTER_DOOR, true);
             break;
         case TYPE_TWINS:
             // Either of the twins can set data, so return to avoid double changing
@@ -461,7 +468,7 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
                 return;
 
             m_encounter[type] = data;
-            DoUseDoorOrButton(GO_TWINS_ENTER_DOOR);
+            DoUseOpenableObject(GO_TWINS_ENTER_DOOR, m_encounter[TYPE_HUHURAN] == DONE && data != IN_PROGRESS);
             if (data == DONE)
                 DoUseDoorOrButton(GO_TWINS_EXIT_DOOR);
             break;

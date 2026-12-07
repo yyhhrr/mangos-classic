@@ -36,7 +36,7 @@ enum
     SPELL_FRENZY                = 26051,        // triggers 26052 - Poison Bolt Volley (will hit the 15 closest people)
     SPELL_BERSERK               = 26068,        // triggers 26052 - Poison Bolt Volley (will hit the 15 closest people)
     SPELL_NOXIOUS_POISON        = 26053,
-    SPELL_WYVERN_STING          = 26180,        // triggers 26233 on aura removal, doing 500 nature damage if 26180 expires (confirmed) and about 3K if dispelled early (amount unconfirmed)
+    SPELL_WYVERN_STING          = 26180,
     SPELL_WYVERN_STING_DAMAGE   = 26233,
     SPELL_ACID_SPIT             = 26050
 };
@@ -65,6 +65,7 @@ struct boss_huhuranAI : public CombatAI
     }
 
     ScriptedInstance* m_instance;
+    GuidSet m_stungTargets;
 
     void Aggro(Unit* /*who*/) override
     {
@@ -72,16 +73,34 @@ struct boss_huhuranAI : public CombatAI
             m_instance->SetData(TYPE_HUHURAN, IN_PROGRESS);
     }
 
-    void JustReachedHome() override
+    void SpellHitTarget(Unit* target, SpellEntry const* spell, SpellMissInfo miss) override
     {
-        if (m_instance)
-            m_instance->SetData(TYPE_HUHURAN, FAIL);
+        if (spell->Id == SPELL_WYVERN_STING && miss == SPELL_MISS_NONE)
+            m_stungTargets.insert(target->GetObjectGuid());
     }
 
-    void JustDied(Unit* /*killer*/) override
+    void ClearWyvernStings()
     {
+        for (ObjectGuid guid : m_stungTargets)
+            if (Unit* target = m_creature->GetMap()->GetUnit(guid))
+                target->RemoveAurasByCasterSpell(SPELL_WYVERN_STING, m_creature->GetObjectGuid());
+        m_stungTargets.clear();
+    }
+
+    void EnterEvadeMode() override
+    {
+        if (m_instance && m_instance->GetData(TYPE_HUHURAN) == IN_PROGRESS)
+            m_instance->SetData(TYPE_HUHURAN, FAIL);
+        ClearWyvernStings();
+        CombatAI::EnterEvadeMode();
+    }
+
+    void JustDied(Unit* killer) override
+    {
+        CombatAI::JustDied(killer);
         if (m_instance)
             m_instance->SetData(TYPE_HUHURAN, DONE);
+        ClearWyvernStings();
     }
 
     void ExecuteAction(uint32 action) override
@@ -91,10 +110,12 @@ struct boss_huhuranAI : public CombatAI
             case HUHURAN_BERSERK_HP_CHECK:
                 if (m_creature->GetHealthPercent() > 30.0f)
                     return;
+                [[fallthrough]];
             case HUHURAN_BERSERK:
             {
                 if (DoCastSpellIfCan(nullptr, SPELL_BERSERK) == CAST_OK)
                 {
+                    m_creature->RemoveAurasDueToSpell(SPELL_FRENZY);
                     DoScriptText(EMOTE_GENERIC_BERSERK, m_creature);
                     SetActionReadyStatus(HUHURAN_BERSERK_HP_CHECK, false);
                     DisableCombatAction(HUHURAN_BERSERK);
@@ -134,18 +155,23 @@ struct boss_huhuranAI : public CombatAI
     }
 };
 
-struct HuhuranWyvernSting : public AuraScript // TODO: Add spell script for filtering
+struct HuhuranWyvernSting : public AuraScript
 {
     void OnApply(Aura* aura, bool apply) const override
     {
-        if (!apply)
-        {
-            if (Unit* caster = aura->GetCaster())
-            {
-                int32 natureDamage = (aura->GetRemoveMode() == AURA_REMOVE_BY_DISPEL) ? 3000 : 500;  // Deal 500 nature damage on spell expire but 3000 if dispelled
-                caster->CastCustomSpell(aura->GetTarget(), 26233, &natureDamage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED);
-            }
-        }
+        if (apply || aura->GetEffIndex() != EFFECT_INDEX_0)
+            return;
+
+        AuraRemoveMode const mode = aura->GetRemoveMode();
+        if (mode != AURA_REMOVE_BY_EXPIRE && mode != AURA_REMOVE_BY_DISPEL)
+            return;
+
+        Unit* caster = aura->GetCaster();
+        if (!caster || !caster->IsAlive() || !caster->IsInCombat())
+            return;
+
+        int32 const natureDamage = mode == AURA_REMOVE_BY_DISPEL ? 3000 : 500;
+        caster->CastCustomSpell(aura->GetTarget(), SPELL_WYVERN_STING_DAMAGE, &natureDamage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED);
     }
 };
 
