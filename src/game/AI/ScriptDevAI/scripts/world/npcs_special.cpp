@@ -358,7 +358,6 @@ bool npc_doctorAI::BeginEvent(Player* player)
         for (auto& point : HordeCoords)
             m_vPatientSummonCoordinates.push_back(&point);
     m_bIsEventInProgress = true;
-    m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE);
     return true;
 }
 
