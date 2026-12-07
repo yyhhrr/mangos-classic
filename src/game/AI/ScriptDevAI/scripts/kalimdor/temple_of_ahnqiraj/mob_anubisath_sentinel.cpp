@@ -25,6 +25,7 @@ EndScriptData
 
 #include "AI/ScriptDevAI/base/CombatAI.h"
 #include "AI/ScriptDevAI/include/sc_common.h"
+#include "Maps/SpawnGroupDefines.h"
 
 /*######
 ## npc_anubisath_sentinel
@@ -48,8 +49,6 @@ enum
     SPELL_HEAL_BRETHEN              = 26565,
 
     SPELL_ENRAGE                    = 8599,
-
-    MAX_BUDDY                       = 4
 };
 
 enum AnubSentinelActions
@@ -60,148 +59,75 @@ enum AnubSentinelActions
 
 struct npc_anubisath_sentinelAI : public CombatAI
 {
-    npc_anubisath_sentinelAI(Creature* creature) : CombatAI(creature, ANUBSENTINEL_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    npc_anubisath_sentinelAI(Creature* creature) : CombatAI(creature, ANUBSENTINEL_ACTION_MAX)
     {
         AddTimerlessCombatAction(ANUBSENTINEL_BERSERK_HP_CHECK, true);         // Soft enrage at 30% HP
-        m_assistList.clear();
     }
 
-    ScriptedInstance* m_instance;
-
-    int32 m_myAbility;
-    std::vector<uint32> m_abilities;
-
-    GuidList m_assistList;
+    int32 m_myAbility = 0;
 
     void Reset() override
     {
         CombatAI::Reset();
         m_myAbility = 0;
-        m_abilities = { SPELL_PERIODIC_MANA_BURN, SPELL_MENDING, SPELL_PERIODIC_SHADOW_STORM, SPELL_PERIODIC_THUNDERCLAP, SPELL_MORTAL_STRIKE, SPELL_FIRE_ARCANE_REFLECT, SPELL_SHADOW_FROST_REFLECT, SPELL_PERIODIC_KNOCK_AWAY, SPELL_THORNS };
     }
 
     void GetAIInformation(ChatHandler& reader) override
     {
-        if (m_assistList.empty())
-            reader.PSendSysMessage("Anubisath Sentinel - group not assigned, will be assigned OnAggro");
-        if (m_assistList.size() == MAX_BUDDY)
-            reader.PSendSysMessage("Anubisath Sentinel - proper group found, own ability is %u", m_myAbility);
-        else
-            reader.PSendSysMessage("Anubisath Sentinel - not correct number of mobs for group found. Number found %u, should be %u", uint32(m_assistList.size()), MAX_BUDDY);
+        SpawnGroupEntry const* group = GetPack();
+        reader.PSendSysMessage("Anubisath Sentinel - group %u, own ability %u", group ? group->Id : 0, uint32(m_myAbility));
     }
 
-    void EnterEvadeMode() override
+    SpawnGroupEntry const* GetPack() const
     {
-        CombatAI::EnterEvadeMode();
+        return m_creature->GetMap()->GetMapDataContainer().GetSpawnGroupByGuid(m_creature->GetDbGuid(), TYPEID_UNIT);
+    }
 
-        for (auto guid : m_assistList)
+    void Aggro(Unit* /*who*/) override
+    {
+        if (m_myAbility)
+            return;
+
+        int32 abilities[] = { SPELL_PERIODIC_MANA_BURN, SPELL_MENDING, SPELL_PERIODIC_SHADOW_STORM, SPELL_PERIODIC_THUNDERCLAP,
+            SPELL_MORTAL_STRIKE, SPELL_FIRE_ARCANE_REFLECT, SPELL_SHADOW_FROST_REFLECT, SPELL_PERIODIC_KNOCK_AWAY, SPELL_THORNS };
+        std::shuffle(std::begin(abilities), std::end(abilities), *GetRandomGenerator());
+        SetAbility(abilities[0]);
+        if (SpawnGroupEntry const* group = GetPack())
         {
-            // Skip self as we are obviously alive and in world
-            if (guid == m_creature->GetObjectGuid())
-                continue;
-
-            // Respawn fallen Anubisath Sentinel
-            if (Creature* buddy = m_creature->GetMap()->GetCreature(guid))
-            {
-                if (buddy->IsDead())
-                    buddy->Respawn();
-            }
+            size_t nextAbility = 1;
+            for (SpawnGroupDbGuids const& member : group->DbGuids)
+                if (Creature* buddy = m_creature->GetMap()->GetCreature(member.DbGuid); buddy && buddy != m_creature && buddy->IsAlive())
+                    if (auto* buddyAI = dynamic_cast<npc_anubisath_sentinelAI*>(buddy->AI()); buddyAI && nextAbility < std::size(abilities))
+                        buddyAI->SetAbility(abilities[nextAbility++]);
         }
     }
 
-    void Aggro(Unit* who) override
+    void SetAbility(int32 ability)
     {
-        // Find all buddies
-        if (m_assistList.empty())
-        {
-            CreatureList assistList;
-            GetCreatureListWithEntryInGrid(assistList, m_creature, m_creature->GetEntry(), 80.0f);
+        if (m_myAbility)
+            return;
 
-            for (auto& iter : assistList)
-                m_assistList.push_back(iter->GetObjectGuid());
-
-            if (m_assistList.size() != MAX_BUDDY)
-                script_error_log("npc_anubisath_sentinel for %s found too few/too many buddies, expected %u.", m_creature->GetGuidStr().c_str(), MAX_BUDDY);
-        }
-
-        if (!m_myAbility)
-        {
-            std::shuffle(m_abilities.begin(), m_abilities.end(), *GetRandomGenerator()); // shuffle the abilities, they will be set to the current creature and its siblings
-            SetAbility();
-            InitSentinelsNear(who);
-        }
+        m_myAbility = ability;
+        DoCastSpellIfCan(m_creature, m_myAbility, CAST_TRIGGERED);
     }
 
     void JustDied(Unit* /*killer*/) override
     {
-        DoTransferAbility();
-    }
-
-    void SetAbility(bool forced=false, uint32 abilityId=0)
-    {
-        if (m_myAbility) // Do not set ability if already force set by the first Anubisath Sentinel to get aggro
+        SpawnGroupEntry const* group = GetPack();
+        if (!group || !m_myAbility)
             return;
 
-        // This Anubisath Sentinel is the first one to set his ability as it is the one that got initial aggro
-        // Pick the first ability in the (randomised) list of abilities
-        if (!forced)
-            m_myAbility = m_abilities[0];
-        // This Anubisath Sentinel is forced to set his ability by the first sentinel to get aggro
-        // Check that the requested ability is valid
-        else if (std::find(m_abilities.begin(), m_abilities.end(), abilityId) != m_abilities.end())
-            m_myAbility = abilityId;
-        else
+        bool announced = false;
+        for (SpawnGroupDbGuids const& member : group->DbGuids)
         {
-            script_error_log("npc_anubisath_sentinel for %s: request illegal spell ID as ability %u.", m_creature->GetGuidStr().c_str(), abilityId);
-            return;
-        }
-
-        DoCastSpellIfCan(m_creature, m_myAbility, CAST_TRIGGERED);
-    }
-
-    void DoTransferAbility()
-    {
-        bool hasDoneEmote = false;
-        for (auto guid : m_assistList)
-        {
-            if (Creature* buddy = m_creature->GetMap()->GetCreature(guid))
+            if (Creature* buddy = m_creature->GetMap()->GetCreature(member.DbGuid); buddy && buddy != m_creature && buddy->IsAlive())
             {
-                // Don't transfer ability to dead buddies
-                if (guid == m_creature->GetObjectGuid() || !buddy->IsAlive())
-                    continue;
-
-                // Only emote on the first ability transfert
-                if (!hasDoneEmote)
+                if (!announced)
                 {
                     DoScriptText(EMOTE_SHARE_POWERS, m_creature);
-                    hasDoneEmote = true;
+                    announced = true;
                 }
                 m_creature->CastCustomSpell(buddy, SPELL_TRANSFER_POWER, &m_myAbility, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED, nullptr);
-            }
-        }
-    }
-
-    void InitSentinelsNear(Unit* target)
-    {
-        if (!m_assistList.empty())
-        {
-            int8 buddyCount = 1;
-            for (auto guid : m_assistList)
-            {
-                // Don't init ourselves
-                if (guid == m_creature->GetObjectGuid())
-                    continue;
-
-                if (Creature* buddy = m_creature->GetMap()->GetCreature(guid))
-                {
-                    if (buddy->IsAlive())
-                    {
-                        npc_anubisath_sentinelAI* buddyAI = static_cast<npc_anubisath_sentinelAI*>(buddy->AI());
-                        buddyAI->SetAbility(true, m_abilities[buddyCount]);
-                        ++buddyCount;
-                        buddy->AI()->AttackStart(target);
-                    }
-                }
             }
         }
     }

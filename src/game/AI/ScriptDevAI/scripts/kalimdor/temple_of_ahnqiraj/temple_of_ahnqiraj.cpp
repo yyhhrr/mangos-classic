@@ -28,10 +28,23 @@ EndScriptData
 #include "Globals/ObjectMgr.h"
 #include "Maps/MapPersistentStateMgr.h"
 #include "Maps/SpawnManager.h"
+#include "Spells/SpellAuras.h"
 
 namespace
 {
 constexpr uint32 SARTURA_SPAWN_GROUP = 5310010;
+constexpr uint32 FIRST_CHAMPION_GROUP = 5310000;
+constexpr uint32 LAST_CHAMPION_GROUP = 5310007;
+constexpr uint32 FIRST_SENTINEL_GROUP = 5310022;
+constexpr uint32 SECOND_SENTINEL_GROUP = 5310023;
+constexpr uint32 CONDITION_CTHUN_GRASPS = 5310024;
+constexpr uint32 NPC_VEKNISS_SOLDIER = 15229;
+constexpr uint32 NPC_VEKNISS_DRONE = 15300;
+constexpr uint32 NPC_QIRAJI_MINDSLAYER = 15246;
+constexpr uint32 NPC_QIRAJI_SLAYER = 15250;
+constexpr uint32 NPC_QIRAJI_CHAMPION = 15252;
+constexpr uint32 NPC_ANUBISATH_SENTINEL = 15264;
+constexpr uint32 SPELL_CHAMPION_VENGEANCE = 25164;
 constexpr uint32 twinEntries[] = { NPC_VEKNILASH, NPC_VEKLOR };
 constexpr float OURO_ROOM_RADIUS = 100.0f;
 constexpr float OURO_ROOM_HEIGHT = 14.0f;
@@ -123,7 +136,18 @@ bool instance_temple_of_ahnqiraj::IsEncounterInProgress() const
 
 bool instance_temple_of_ahnqiraj::CanSpawnCreatureGroup(uint32 groupId) const
 {
+    if (groupId == FIRST_SENTINEL_GROUP || groupId == SECOND_SENTINEL_GROUP)
+        return GetData(TYPE_SKERAM) != DONE;
+
     return groupId != SARTURA_SPAWN_GROUP || GetData(TYPE_SARTURA) == NOT_STARTED;
+}
+
+bool instance_temple_of_ahnqiraj::CheckConditionCriteriaMeet(Player const* player, uint32 criterion, WorldObject const* source, uint32 sourceType) const
+{
+    if (criterion == CONDITION_CTHUN_GRASPS)
+        return GetData(TYPE_CTHUN) != DONE;
+
+    return ScriptedInstance::CheckConditionCriteriaMeet(player, criterion, source, sourceType);
 }
 
 void instance_temple_of_ahnqiraj::OnPlayerEnter(Player* player)
@@ -224,6 +248,10 @@ void instance_temple_of_ahnqiraj::OnCreatureEnterCombat(Creature* creature)
 
 void instance_temple_of_ahnqiraj::OnCreatureEvade(Creature* creature)
 {
+    if (creature->GetEntry() == NPC_ANUBISATH_SENTINEL)
+        if (CreatureGroup const* group = creature->GetCreatureGroup())
+            m_sentinelResets.insert(group->GetGroupEntry().Id);
+
     if (GetData(TYPE_SARTURA) == IN_PROGRESS && IsSarturaGroupMember(*creature))
         SetData(TYPE_SARTURA, FAIL);
 
@@ -236,6 +264,10 @@ void instance_temple_of_ahnqiraj::OnCreatureDeath(Creature* creature)
 {
     switch (creature->GetEntry())
     {
+        case NPC_QIRAJI_MINDSLAYER:
+        case NPC_QIRAJI_SLAYER:
+            HandleQirajiEscortDeath(*creature);
+            break;
         case NPC_OURO:
             if (creature->GetObjectGuid() == m_ouroBoss && GetData(TYPE_OURO) == IN_PROGRESS)
                 SetData(TYPE_OURO, DONE);
@@ -284,6 +316,30 @@ void instance_temple_of_ahnqiraj::OnCreatureDeath(Creature* creature)
     }
 }
 
+void instance_temple_of_ahnqiraj::HandleQirajiEscortDeath(Creature const& escort)
+{
+    SpawnGroupEntry const* group = instance->GetMapDataContainer().GetSpawnGroupByGuid(escort.GetDbGuid(), TYPEID_UNIT);
+    if (!group || group->Id < FIRST_CHAMPION_GROUP || group->Id > LAST_CHAMPION_GROUP)
+        return;
+
+    time_t const now = time(nullptr);
+    Creature* champion = nullptr;
+    for (SpawnGroupDbGuids const& member : group->DbGuids)
+    {
+        if (member.DbGuid == escort.GetDbGuid())
+            continue;
+
+        Creature* creature = instance->GetCreature(member.DbGuid);
+        if (member.OwnEntry == NPC_QIRAJI_CHAMPION)
+            champion = creature;
+        else if (creature ? creature->IsAlive() : instance->GetPersistentState()->GetCreatureRespawnTime(member.DbGuid) <= now)
+            return;
+    }
+
+    if (champion && champion->IsAlive() && champion->IsInCombat() && !champion->HasAura(SPELL_CHAMPION_VENGEANCE))
+        champion->CastSpell(champion, SPELL_CHAMPION_VENGEANCE, TRIGGERED_OLD_TRIGGERED);
+}
+
 void instance_temple_of_ahnqiraj::OnCreatureDespawn(Creature* creature)
 {
     ObjectGuid const guid = creature->GetObjectGuid();
@@ -323,6 +379,11 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
             break;
         case NPC_FANKRISS:
             RestoreDefeatedBossRespawn(*creature, TYPE_FANKRISS);
+            break;
+        case NPC_VEKNISS_SOLDIER:
+        case NPC_VEKNISS_DRONE:
+            if (creature->HasStaticDBSpawnData())
+                RestoreLinkedBossRespawns();
             break;
         case NPC_HUHURAN:
             RestoreDefeatedBossRespawn(*creature, TYPE_HUHURAN);
@@ -480,6 +541,8 @@ void instance_temple_of_ahnqiraj::RestoreLinkedBossRespawns()
             encounter = TYPE_BUG_TRIO;
         else if (entry == NPC_OURO_SPAWNER)
             encounter = TYPE_OURO;
+        else if (entry == NPC_FANKRISS && GetData(TYPE_FANKRISS) == DONE)
+            encounter = TYPE_FANKRISS;
         else if (entry == NPC_EYE_OF_CTHUN || entry == NPC_CTHUN)
         {
             encounter = TYPE_CTHUN;
@@ -982,9 +1045,62 @@ uint32 instance_temple_of_ahnqiraj::GetData(uint32 type) const
     return 0;
 }
 
+void instance_temple_of_ahnqiraj::UpdateSentinelResets()
+{
+    for (auto itr = m_sentinelResets.begin(); itr != m_sentinelResets.end();)
+    {
+        SpawnGroup* spawn = instance->GetSpawnManager().GetSpawnGroup(*itr);
+        CreatureGroup* group = spawn ? spawn->GetCreatureGroup() : nullptr;
+        if (group && (!group->IsOutOfCombat() || group->IsEvading()))
+        {
+            ++itr;
+            continue;
+        }
+
+        if (group && CanSpawnCreatureGroup(*itr))
+        {
+            for (SpawnGroupDbGuids const& member : group->GetGroupEntry().DbGuids)
+                if (Creature* creature = instance->GetCreature(member.DbGuid); creature && creature->IsDead())
+                    creature->RemoveCorpse();
+            group->ClearRespawnTimes();
+        }
+        itr = m_sentinelResets.erase(itr);
+    }
+}
+
+void instance_temple_of_ahnqiraj::WhisperCthun()
+{
+    Creature* cthun = GetSingleCreatureFromStorage(NPC_CTHUN, true);
+    if (!cthun)
+        return;
+
+    TimePoint const now = instance->GetCurrentClockTime();
+    for (auto itr = m_cthunWhisperCooldowns.begin(); itr != m_cthunWhisperCooldowns.end();)
+    {
+        if (itr->second <= now)
+            itr = m_cthunWhisperCooldowns.erase(itr);
+        else
+            ++itr;
+    }
+
+    std::vector<Player*> players;
+    for (auto const& reference : instance->GetPlayers())
+        if (Player* player = reference.getSource(); player && player->IsAlive() && !player->IsGameMaster() &&
+            !player->IsInCombat() && !m_cthunWhisperCooldowns.count(player->GetObjectGuid()))
+            players.push_back(player);
+
+    if (!players.empty())
+    {
+        Player* player = players[urand(0, players.size() - 1)];
+        DoScriptText(SAY_CTHUN_WHISPER_1 - int32(urand(0, 7)), cthun, player);
+        m_cthunWhisperCooldowns[player->GetObjectGuid()] = now + std::chrono::minutes(10);
+    }
+}
+
 void instance_temple_of_ahnqiraj::Update(uint32 diff)
 {
     DialogueUpdate(diff);
+    UpdateSentinelResets();
     UpdateSarturaReset();
     UpdateTwinsReset();
     UpdateOuroEncounter(diff);
@@ -1005,31 +1121,55 @@ void instance_temple_of_ahnqiraj::Update(uint32 diff)
     if (GetData(TYPE_CTHUN) == IN_PROGRESS || GetData(TYPE_CTHUN) == DONE)
         return;
 
-    if (m_uiCthunWhisperTimer < diff)
+    if (m_uiCthunWhisperTimer <= diff)
     {
-        if (Player* pPlayer = GetPlayerInMap())
-        {
-            if (Creature* pCthun = GetSingleCreatureFromStorage(NPC_CTHUN))
-            {
-                // ToDo: also cast the C'thun Whispering charm spell - requires additional research
-                switch (urand(0, 7))
-                {
-                    case 0: DoScriptText(SAY_CTHUN_WHISPER_1, pCthun, pPlayer); break;
-                    case 1: DoScriptText(SAY_CTHUN_WHISPER_2, pCthun, pPlayer); break;
-                    case 2: DoScriptText(SAY_CTHUN_WHISPER_3, pCthun, pPlayer); break;
-                    case 3: DoScriptText(SAY_CTHUN_WHISPER_4, pCthun, pPlayer); break;
-                    case 4: DoScriptText(SAY_CTHUN_WHISPER_5, pCthun, pPlayer); break;
-                    case 5: DoScriptText(SAY_CTHUN_WHISPER_6, pCthun, pPlayer); break;
-                    case 6: DoScriptText(SAY_CTHUN_WHISPER_7, pCthun, pPlayer); break;
-                    case 7: DoScriptText(SAY_CTHUN_WHISPER_8, pCthun, pPlayer); break;
-                }
-            }
-        }
+        WhisperCthun();
         m_uiCthunWhisperTimer = urand(90 * IN_MILLISECONDS, 5 * MINUTE * IN_MILLISECONDS);
     }
     else
         m_uiCthunWhisperTimer -= diff;
 }
+
+struct ObsidianNullify : public SpellScript
+{
+    void OnHit(Spell* spell, SpellMissInfo miss) const override
+    {
+        Unit* target = spell->GetUnitTarget();
+        uint32 const nullify = spell->m_spellInfo->Id;
+        if (miss != SPELL_MISS_NONE || !target || !target->IsPlayer() || !target->IsAlive() || !target->HasAura(nullify))
+            return;
+
+        std::vector<std::pair<uint32, ObjectGuid>> buffs;
+        for (auto const& [id, holder] : target->GetSpellAuraHolderMap())
+            if (id != nullify && holder->IsPositive() && !holder->IsPassive())
+                buffs.emplace_back(id, holder->GetCasterGuid());
+
+        for (auto const& [id, caster] : buffs)
+            if (SpellAuraHolder* holder = target->GetSpellAuraHolder(id, caster); holder && holder->IsPositive() && !holder->IsPassive())
+                target->RemoveSpellAuraHolder(holder, AURA_REMOVE_BY_DISPEL);
+
+        target->SetHealth(1);
+    }
+};
+
+struct VeknissCatalyst : public SpellScript
+{
+    bool OnCheckTarget(Spell const* /*spell*/, Unit* target, SpellEffectIndex /*effect*/) const override
+    {
+        return target->IsCreature() && target->GetEntry() == NPC_VEKNISS_DRONE && target->IsAlive();
+    }
+
+    void OnEffectExecute(Spell* spell, SpellEffectIndex effect) const override
+    {
+        Unit* soldier = spell->GetCaster();
+        Unit* drone = spell->GetUnitTarget();
+        if (effect != EFFECT_INDEX_0 || !soldier || soldier->GetEntry() != NPC_VEKNISS_SOLDIER || !drone || drone->IsInCombat())
+            return;
+
+        if (Unit* enemy = soldier->GetVictim(); enemy && enemy->IsAlive() && drone->AI())
+            drone->AI()->AttackStart(enemy);
+    }
+};
 
 bool AreaTrigger_at_temple_ahnqiraj(Player* player, AreaTriggerEntry const* at)
 {
@@ -1074,4 +1214,7 @@ void AddSC_instance_temple_of_ahnqiraj()
     pNewScript->Name = "event_cthun_reset";
     pNewScript->pProcessEventId = &ProcessEventId_event_reset_cthun;
     pNewScript->RegisterSelf();
+
+    RegisterSpellScript<ObsidianNullify>("spell_obsidian_nullify");
+    RegisterSpellScript<VeknissCatalyst>("spell_vekniss_catalyst");
 }

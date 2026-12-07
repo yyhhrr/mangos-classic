@@ -135,6 +135,7 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
 
         bool IsEncounterInProgress() const override;
         bool CanSpawnCreatureGroup(uint32 groupId) const override;
+        bool CheckConditionCriteriaMeet(Player const* player, uint32 criterion, WorldObject const* source, uint32 sourceType) const override;
 
         void OnCreatureCreate(Creature* creature) override;
         void OnCreatureEnterCombat(Creature* creature) override;
@@ -178,7 +179,9 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
 
         uint32 m_uiCthunWhisperTimer;
         uint32 m_uiSkeramProphecyTimer;
+        std::map<ObjectGuid, TimePoint> m_cthunWhisperCooldowns;
 
+        std::set<uint32> m_sentinelResets;
         std::set<uint32> m_bugTrioDeaths;
         GuidVector m_bugTrioSpawns;
         bool m_linkedBossRespawnsRestored = false;
@@ -197,6 +200,9 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
 
         void RestoreDefeatedBossRespawn(Creature const& creature, uint32 encounter);
         void RestoreLinkedBossRespawns();
+        void UpdateSentinelResets();
+        void HandleQirajiEscortDeath(Creature const& escort);
+        void WhisperCthun();
         void ResetBugTrio();
         void UpdateSarturaReset();
         void UpdateTwinsReset();

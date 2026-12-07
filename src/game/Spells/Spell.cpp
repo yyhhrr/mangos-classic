@@ -8165,11 +8165,10 @@ bool Spell::OnCheckTarget(Unit* target, SpellEffectIndex eff) const
         case 25754:                                         // Moam - Drain Mana
         case 25676:                                         // Obsidian Destroyer - Drain Mana
             return target->IsPlayer() && target->IsAlive() && target->GetPowerType() == POWER_MANA && target->GetPower(POWER_MANA) > 0;
-        case 26457:
-        case 26559:
-            if (target->GetPowerType() != POWER_MANA)
-                return false;
-            break;
+        case 26457:                                         // Obsidian Eradicator - Drain Mana
+        case 26559:                                         // Obsidian Nullifier - Drain Mana
+            return target->IsPlayer() && target->IsAlive() && target->GetPowerType() == POWER_MANA &&
+                target->GetPower(POWER_MANA) > 0 && m_caster && m_caster->IsWithinLOSInMap(target);
         default:
             if (SpellScript* script = GetSpellScript())
                 return script->OnCheckTarget(this, target, eff);
