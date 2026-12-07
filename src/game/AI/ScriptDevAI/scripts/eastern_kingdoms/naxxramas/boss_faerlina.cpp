@@ -89,6 +89,14 @@ struct boss_faerlinaAI : public BossAI
 // 28732 - Widow's Embrace
 struct WidowEmbrace : public SpellScript, public AuraScript
 {
+    bool OnCheckTarget(Spell const* /*spell*/, Unit* target, SpellEffectIndex effIdx) const override
+    {
+        if (effIdx != EFFECT_INDEX_0)
+            return true;
+
+        return target->IsAlive() && (target->IsPlayer() || target->GetEntry() == NPC_FAERLINA);
+    }
+
     void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
         if (effIdx == EFFECT_INDEX_1)
@@ -98,11 +106,22 @@ struct WidowEmbrace : public SpellScript, public AuraScript
         }
     }
 
+    void OnAuraInit(Aura* aura) const override
+    {
+        // Nearby players see the debuff without receiving its casting-speed penalty.
+        if (aura->GetTarget()->IsPlayer())
+        {
+            aura->GetModifier()->m_auraname = SPELL_AURA_DUMMY;
+            aura->GetModifier()->m_amount = 0;
+        }
+    }
+
     void OnApply(Aura* aura, bool apply) const override
     {
-        if (!apply)
-            return;
         Unit* target = aura->GetTarget();
+        if (!apply || target->GetEntry() != NPC_FAERLINA)
+            return;
+
         target->RemoveAurasDueToSpell(SPELL_ENRAGE);
         target->CastSpell(nullptr, SPELL_WIDOWS_EMBRACE_CD, TRIGGERED_OLD_TRIGGERED);
     }

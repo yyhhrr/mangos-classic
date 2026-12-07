@@ -178,6 +178,9 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
             m_faerlinaFollowersList.push_back(creature->GetObjectGuid());
             break;
         }
+        case NPC_NAXXRAMAS_WORSHIPPER:
+            m_faerlinaWorshippers.insert(creature->GetObjectGuid());
+            break;
         case NPC_SUB_BOSS_TRIGGER:  m_gothikTriggerList.push_back(creature->GetObjectGuid()); break;
         case NPC_TESLA_COIL:        m_thaddiusTeslaCoilList.push_back(creature->GetObjectGuid()); break;
         case NPC_UNREL_TRAINEE:
@@ -221,6 +224,13 @@ static void SetAnubEntranceState(GameObject* door, uint32 encounter)
         door->RemoveFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
 }
 
+static void SetFaerlinaDoorState(GameObject* door, uint32 encounter)
+{
+    bool const open = door->GetEntry() == GO_ARAC_FAER_WEB ? encounter != IN_PROGRESS : encounter == DONE;
+    door->SetGoState(open ? GO_STATE_ACTIVE : GO_STATE_READY);
+    door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
@@ -235,16 +245,11 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
                 gameObject->SetGoState(GO_STATE_ACTIVE);
             break;
         case GO_ARAC_FAER_WEB:
-            break;
         case GO_ARAC_FAER_DOOR:
-            if (m_auiEncounter[TYPE_FAERLINA] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+        case GO_ARAC_MAEX_OUTER_DOOR:
+            SetFaerlinaDoorState(gameObject, m_auiEncounter[TYPE_FAERLINA]);
             break;
         case GO_ARAC_MAEX_INNER_DOOR:
-            break;
-        case GO_ARAC_MAEX_OUTER_DOOR:
-            if (m_auiEncounter[TYPE_FAERLINA] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
             break;
 
         // Plague Quarter
@@ -407,6 +412,17 @@ void instance_naxxramas::OnCreatureDeath(Creature* creature)
     }
 }
 
+void instance_naxxramas::OnCreatureEvade(Creature* creature)
+{
+    if (creature->GetEntry() != NPC_FAERLINA)
+        return;
+
+    // Normal evade preserves possession auras. Restore the worshippers' AI before linked creatures reset.
+    for (ObjectGuid guid : m_faerlinaWorshippers)
+        if (Creature* worshipper = instance->GetCreature(guid))
+            worshipper->BreakCharmIncoming();
+}
+
 void instance_naxxramas::OnCreatureRespawn(Creature* creature)
 {
     switch (creature->GetEntry())
@@ -449,13 +465,10 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 gate->SetGoState(data == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case TYPE_FAERLINA:
-            DoUseDoorOrButton(GO_ARAC_FAER_WEB);
-            if (data == DONE)
-            {
-                DoUseDoorOrButton(GO_ARAC_FAER_DOOR);
-                DoUseDoorOrButton(GO_ARAC_MAEX_OUTER_DOOR);
-            }
             m_auiEncounter[type] = data;
+            for (uint32 entry : {GO_ARAC_FAER_WEB, GO_ARAC_FAER_DOOR, GO_ARAC_MAEX_OUTER_DOOR})
+                if (GameObject* door = GetSingleGameObjectFromStorage(entry))
+                    SetFaerlinaDoorState(door, data);
             break;
         case TYPE_MAEXXNA:
             m_auiEncounter[type] = data;

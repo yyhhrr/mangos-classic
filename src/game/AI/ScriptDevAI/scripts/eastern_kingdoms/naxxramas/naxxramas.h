@@ -74,6 +74,7 @@ enum
     NPC_FAERLINA                = 15953,
     NPC_NAXXRAMAS_CULTIST       = 15980,
     NPC_NAXXRAMAS_ACOLYTE       = 15981,
+    NPC_NAXXRAMAS_WORSHIPPER    = 16506,
     NPC_CRYPT_GUARD             = 16573,
     NPC_CORPSE_SCARAB           = 16698,
 
@@ -269,6 +270,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void OnObjectCreate(GameObject* gameObject) override;
 
         void OnCreatureDeath(Creature* creature) override;
+        void OnCreatureEvade(Creature* creature) override;
 
         void OnCreatureRespawn(Creature* creature) override;
 
@@ -302,6 +304,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         GuidList m_gothikTriggerList;
         GuidList m_zombieChowList;
         GuidList m_faerlinaFollowersList;
+        GuidSet m_faerlinaWorshippers;
         GuidList m_unrelentingSideList;
         GuidList m_spectralSideList;
         GuidList m_icrecrownGuardianList;
