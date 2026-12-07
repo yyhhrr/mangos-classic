@@ -32,6 +32,9 @@ enum
     NPC_VEKNILASH               = 15275,
     NPC_MASTERS_EYE             = 15963,
     NPC_OURO_SPAWNER            = 15957,
+    NPC_OURO                    = 15517,
+    NPC_OURO_DIRT_MOUND         = 15712,
+    NPC_OURO_SCARAB             = 15718,
     NPC_VISCIDUS                = 15299,
 
     // C'Thun encounter
@@ -122,6 +125,7 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         void OnCreatureEnterCombat(Creature* creature) override;
         void OnCreatureEvade(Creature* creature) override;
         void OnCreatureDeath(Creature* creature) override;
+        void OnCreatureDespawn(Creature* creature) override;
         void OnObjectCreate(GameObject* go) override;
         void OnCreatureRespawn(Creature* creature) override;
 
@@ -136,6 +140,9 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         void ApplyTwinDamage(Creature& target, uint32& damage);
         void ApplyTwinHealing(Creature& target);
         void TrackTwinBug(Creature const& bug);
+        bool IsInsideOuroRoom(WorldObject const& object) const;
+        bool IsOuroParticipant(Player const& player) const;
+        void RemoveOuroBase();
 
         const char* Save() const override { return m_strInstData.c_str(); }
         void Load(const char* chrIn) override;
@@ -155,6 +162,9 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         bool m_sarturaRespawnsRestored = false;
         uint64 m_twinsHealth = 0;
         std::set<ObjectGuid> m_twinsBugs;
+        ObjectGuid m_ouroBoss;
+        std::set<ObjectGuid> m_ouroSummons;
+        uint32 m_ouroCheckTimer = 1000;
 
         void RestoreDefeatedBossRespawn(Creature const& creature, uint32 encounter);
         void RestoreLinkedBossRespawns();
@@ -162,6 +172,8 @@ class instance_temple_of_ahnqiraj : public ScriptedInstance, private DialogueHel
         void UpdateSarturaReset();
         void UpdateTwinsReset();
         void ClearTwinBugs();
+        void UpdateOuroEncounter(uint32 diff);
+        void ClearOuroEncounter(bool despawnBoss);
         void JustDidDialogueStep(int32 entry) override;
 };
 

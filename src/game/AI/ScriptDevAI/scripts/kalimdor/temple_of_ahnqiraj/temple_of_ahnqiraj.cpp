@@ -33,6 +33,8 @@ namespace
 {
 constexpr uint32 SARTURA_SPAWN_GROUP = 5310010;
 constexpr uint32 twinEntries[] = { NPC_VEKNILASH, NPC_VEKLOR };
+constexpr float OURO_ROOM_RADIUS = 100.0f;
+constexpr float OURO_ROOM_HEIGHT = 14.0f;
 
 uint32 OtherEmperor(uint32 entry)
 {
@@ -205,6 +207,10 @@ void instance_temple_of_ahnqiraj::OnCreatureDeath(Creature* creature)
 {
     switch (creature->GetEntry())
     {
+        case NPC_OURO:
+            if (creature->GetObjectGuid() == m_ouroBoss && GetData(TYPE_OURO) == IN_PROGRESS)
+                SetData(TYPE_OURO, DONE);
+            break;
         case NPC_VEKNILASH:
         case NPC_VEKLOR:
             if (Creature* brother = GetSingleCreatureFromStorage(OtherEmperor(creature->GetEntry()), true))
@@ -249,6 +255,18 @@ void instance_temple_of_ahnqiraj::OnCreatureDeath(Creature* creature)
     }
 }
 
+void instance_temple_of_ahnqiraj::OnCreatureDespawn(Creature* creature)
+{
+    ObjectGuid const guid = creature->GetObjectGuid();
+    if (guid == m_ouroBoss)
+    {
+        m_ouroBoss.Clear();
+        if (GetData(TYPE_OURO) == IN_PROGRESS)
+            SetData(TYPE_OURO, FAIL);
+    }
+    m_ouroSummons.erase(guid);
+}
+
 void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
 {
     switch (creature->GetEntry())
@@ -284,9 +302,22 @@ void instance_temple_of_ahnqiraj::OnCreatureCreate(Creature* creature)
             [[fallthrough]];
         case NPC_SARTURA:
         case NPC_MASTERS_EYE:
-        case NPC_OURO_SPAWNER:
         case NPC_CTHUN:
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
+            break;
+        case NPC_OURO_SPAWNER:
+            if (creature->HasStaticDBSpawnData())
+                RestoreLinkedBossRespawns();
+            m_npcEntryGuidStore[NPC_OURO_SPAWNER] = creature->GetObjectGuid();
+            break;
+        case NPC_OURO:
+            if (GetData(TYPE_OURO) == IN_PROGRESS && !m_ouroBoss)
+                m_ouroBoss = creature->GetObjectGuid();
+            break;
+        case NPC_OURO_DIRT_MOUND:
+        case NPC_OURO_SCARAB:
+            if (GetData(TYPE_OURO) == IN_PROGRESS && creature->IsTemporarySummon())
+                m_ouroSummons.insert(creature->GetObjectGuid());
             break;
         case NPC_POISON_CLOUD:
         case NPC_YAUJ_BROOD:
@@ -392,6 +423,8 @@ void instance_temple_of_ahnqiraj::RestoreLinkedBossRespawns()
             encounter = TYPE_TWINS;
         else if (entry == NPC_KRI || entry == NPC_YAUJ || entry == NPC_VEM)
             encounter = TYPE_BUG_TRIO;
+        else if (entry == NPC_OURO_SPAWNER)
+            encounter = TYPE_OURO;
         else
             return false;
 
@@ -547,6 +580,69 @@ void instance_temple_of_ahnqiraj::UpdateTwinsReset()
         SetData(TYPE_TWINS, NOT_STARTED);
 }
 
+bool instance_temple_of_ahnqiraj::IsInsideOuroRoom(WorldObject const& object) const
+{
+    Creature const* spawner = GetSingleCreatureFromStorage(NPC_OURO_SPAWNER, true);
+    if (!spawner)
+        return false;
+
+    Position const& center = spawner->GetRespawnPosition();
+    return std::abs(object.GetPositionZ() - center.z) <= OURO_ROOM_HEIGHT &&
+        object.GetDistance(center.x, center.y, center.z, DIST_CALC_NONE) <= OURO_ROOM_RADIUS * OURO_ROOM_RADIUS;
+}
+
+bool instance_temple_of_ahnqiraj::IsOuroParticipant(Player const& player) const
+{
+    return player.IsAlive() && !player.IsGameMaster() && !player.IsFeigningDeathSuccessfully() &&
+        IsInsideOuroRoom(player);
+}
+
+void instance_temple_of_ahnqiraj::RemoveOuroBase()
+{
+    if (GameObject* base = GetSingleGameObjectFromStorage(GO_SANDWORM_BASE, true))
+    {
+        base->SetLootState(GO_JUST_DEACTIVATED);
+        base->SetForcedDespawn();
+    }
+    m_goEntryGuidStore.erase(GO_SANDWORM_BASE);
+}
+
+void instance_temple_of_ahnqiraj::ClearOuroEncounter(bool despawnBoss)
+{
+    ObjectGuid const boss = m_ouroBoss;
+    m_ouroBoss.Clear();
+    auto summons = std::move(m_ouroSummons);
+    m_ouroSummons.clear();
+    for (ObjectGuid guid : summons)
+        if (Creature* summon = instance->GetCreature(guid))
+            summon->ForcedDespawn();
+
+    RemoveOuroBase();
+    if (despawnBoss)
+        if (Creature* ouro = instance->GetCreature(boss))
+            ouro->ForcedDespawn();
+}
+
+void instance_temple_of_ahnqiraj::UpdateOuroEncounter(uint32 diff)
+{
+    if (GetData(TYPE_OURO) != IN_PROGRESS)
+        return;
+
+    if (m_ouroCheckTimer > diff)
+    {
+        m_ouroCheckTimer -= diff;
+        return;
+    }
+    m_ouroCheckTimer = 1000;
+
+    if (Creature* ouro = instance->GetCreature(m_ouroBoss); ouro && ouro->IsAlive())
+        for (auto const& reference : instance->GetPlayers())
+            if (Player const* player = reference.getSource(); player && IsOuroParticipant(*player))
+                return;
+
+    SetData(TYPE_OURO, FAIL);
+}
+
 void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
 {
     switch (type)
@@ -603,20 +699,24 @@ void instance_temple_of_ahnqiraj::SetData(uint32 type, uint32 data)
                 DoUseOpenableObject(GO_TWINS_EXIT_DOOR, true);
             break;
         case TYPE_OURO:
-            switch (data)
-            {
-                case FAIL:
-                    // Respawn the Ouro spawner on fail
-                    if (Creature* pSpawner = GetSingleCreatureFromStorage(NPC_OURO_SPAWNER))
-                        pSpawner->Respawn();
-                // no break;
-                case DONE:
-                    // Despawn the sandworm base on Done or Fail
-                    if (GameObject* pBase = GetSingleGameObjectFromStorage(GO_SANDWORM_BASE))
-                        pBase->SetLootState(GO_JUST_DEACTIVATED);
-                    break;
-            }
+            if (m_encounter[type] == DONE || m_encounter[type] == data)
+                return;
+
             m_encounter[type] = data;
+            m_ouroCheckTimer = 1000;
+            if (data == DONE || data == FAIL)
+                ClearOuroEncounter(data == FAIL);
+            if (data == FAIL)
+            {
+                if (Creature* spawner = GetSingleCreatureFromStorage(NPC_OURO_SPAWNER, true))
+                {
+                    if (!spawner->IsAlive())
+                        spawner->Respawn();
+                    else if (spawner->IsInCombat())
+                        spawner->AI()->EnterEvadeMode();
+                }
+                m_encounter[type] = NOT_STARTED;
+            }
             break;
         case TYPE_CTHUN:
             if (data == FAIL)
@@ -687,6 +787,8 @@ void instance_temple_of_ahnqiraj::Load(const char* chrIn)
         m_encounter[TYPE_SARTURA] = NOT_STARTED;
     if (GetData(TYPE_TWINS) == FAIL)
         m_encounter[TYPE_TWINS] = NOT_STARTED;
+    if (GetData(TYPE_OURO) == FAIL)
+        m_encounter[TYPE_OURO] = NOT_STARTED;
 
     OUT_LOAD_INST_DATA_COMPLETE;
 }
@@ -704,6 +806,7 @@ void instance_temple_of_ahnqiraj::Update(uint32 diff)
     DialogueUpdate(diff);
     UpdateSarturaReset();
     UpdateTwinsReset();
+    UpdateOuroEncounter(diff);
 
     if (GetData(TYPE_SKERAM) == NOT_STARTED)
     {

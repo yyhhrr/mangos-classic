@@ -27,387 +27,478 @@ EndScriptData
 #include "temple_of_ahnqiraj.h"
 #include "AI/ScriptDevAI/base/CombatAI.h"
 #include "Spells/Scripts/SpellScript.h"
+#include "Spells/SpellMgr.h"
 
 enum
 {
-    // ground spells
-    SPELL_DOUBLE_ATTACK     = 18941,
-    SPELL_SWEEP             = 26103,
-    SPELL_SANDBLAST         = 26102,
-    SPELL_BOULDER           = 26616,
-    SPELL_BERSERK           = 26615,
-
-    // emerge spells
-    SPELL_BIRTH_SPAWN       = 26586,
-    SPELL_GROUND_RUPTURE    = 26100,
-    SPELL_SUMMON_BASE       = 26133,                        // summons gameobject 180795
-
-    // submerge spells
-    SPELL_SUBMERGE_VISUAL   = 26063,
-    SPELL_SUMMON_OURO_MOUNDS = 26058,                       // summons 5 dirt mounds
-    SPELL_SUMMON_TRIGGER    = 26284,
-
-    SPELL_SUMMON_OURO_TRIGG = 26642,
-    SPELL_QUAKE             = 26093,
-    SPELL_DREAM_FOG         = 24780,                        // on mounds
-
-    // other spells - not used
-    SPELL_SUMMON_SCARABS    = 26060,                        // triggered after 30 secs - cast by the Dirt Mounds
-    SPELL_DIRTMOUND_PASSIVE = 26092,                        // casts 26093 every 1 sec - removed from DBC (readded)
-    // SPELL_SET_OURO_HEALTH   = 26075,                     // unused - done through AI
-    // SPELL_SAVE_OURO_HEALTH  = 26076,                     // unused - done through AI
-    // SPELL_TELEPORT_TRIGGER  = 26285,                     // unused
-    // SPELL_SUBMERGE_TRIGGER  = 26104,                     // unused
-    SPELL_SUMMON_OURO_MOUND = 26617,
-    SPELL_SCARABS_PERIODIC  = 26619,
-
-    // summoned npcs
-    NPC_OURO                = 15517,
-    // NPC_OURO_SCARAB       = 15718,                       // summoned by Dirt Mounds
-    NPC_OURO_TRIGGER        = 15717,
-    NPC_DIRT_MOUND          = 15712,
+    SPELL_DOUBLE_ATTACK      = 18941,
+    SPELL_SWEEP              = 26103,
+    SPELL_SANDBLAST          = 26102,
+    SPELL_BOULDER            = 26616,
+    SPELL_BERSERK            = 26615,
+    SPELL_BIRTH_SPAWN        = 26586,
+    SPELL_GROUND_RUPTURE     = 26100,
+    SPELL_SUMMON_BASE        = 26133,
+    SPELL_SUBMERGE_VISUAL    = 26063,
+    SPELL_SUMMON_OURO_MOUNDS = 26058,
+    SPELL_SUMMON_SCARABS     = 26060,
+    SPELL_DIRTMOUND_PASSIVE  = 26092,
+    SPELL_SCARABS_PERIODIC   = 26619,
 };
+
+namespace
+{
+constexpr float GROUND_RUPTURE_RANGE = 10.0f;
+constexpr uint32 OURO_NO_MELEE_SECONDS = 10;
+
+std::vector<Player*> GetOuroPlayers(Creature& creature, instance_temple_of_ahnqiraj const& instance)
+{
+    std::vector<Player*> players;
+    for (auto const& reference : creature.GetMap()->GetPlayers())
+        if (Player* player = reference.getSource(); player && instance.IsOuroParticipant(*player))
+            players.push_back(player);
+    return players;
+}
+}
 
 enum OuroActions
 {
-    OURO_SPAWN,
     OURO_ENRAGE,
     OURO_SUBMERGE,
     OURO_BOULDER,
     OURO_SAND_BLAST,
     OURO_SWEEP,
     OURO_DOUBLE_ATTACK,
-    OURO_NO_MELEE_BURROW,
+    OURO_CHECK_MELEE,
     OURO_ACTION_MAX,
-    OURO_SPAWN_DELAY_ATTACK,
+    OURO_EMERGE,
+    OURO_ENABLE_ATTACK,
+    OURO_HIDE,
+    OURO_RESTORE_FACING,
 };
 
-struct npc_ouro_triggerAI : public ScriptedAI // needs to be before Ouro for compilation reasons
+enum class OuroPhase
 {
-    npc_ouro_triggerAI(Creature* creature) : ScriptedAI(creature)
-    {
-        SetReactState(REACT_PASSIVE);
-        SetCombatMovement(false);
-    }
-
-    void Reset() override
-    {
-
-    }
-
-    float m_ouroHealth;
-
-    void JustRespawned() override
-    {
-        if (Unit* ouro = m_creature->GetSpawner())
-            m_ouroHealth = ouro->GetHealthPercent();
-    }
+    Emerging,
+    AboveGround,
+    Submerged,
 };
 
 struct boss_ouroAI : public CombatAI
 {
-    boss_ouroAI(Creature* creature) : CombatAI(creature, OURO_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData())), m_firstMound(true)
+    boss_ouroAI(Creature* creature) : CombatAI(creature, OURO_ACTION_MAX),
+        m_instance(static_cast<instance_temple_of_ahnqiraj*>(creature->GetInstanceData()))
     {
         AddTimerlessCombatAction(OURO_ENRAGE, true);
-        AddCombatAction(OURO_SPAWN, 300u);
         AddCombatAction(OURO_SUBMERGE, 90000u);
         AddCombatAction(OURO_BOULDER, true);
         AddCombatAction(OURO_SAND_BLAST, 25000u);
         AddCombatAction(OURO_SWEEP, 20000u);
-        AddCombatAction(OURO_DOUBLE_ATTACK, urand(1000, 10000));
-        AddCombatAction(OURO_NO_MELEE_BURROW, 2000u);
-        AddCustomAction(OURO_SPAWN_DELAY_ATTACK, true, [&]() {HandleSpawnDelay(); });
-        m_creature->SetImmobilizedState(true);
+        AddCombatAction(OURO_DOUBLE_ATTACK, 1000, 10000);
+        AddCombatAction(OURO_CHECK_MELEE, 1000u);
+        AddCustomAction(OURO_EMERGE, true, [&]() { Emerge(); });
+        AddCustomAction(OURO_ENABLE_ATTACK, true, [&]() { EnableAttack(); });
+        AddCustomAction(OURO_HIDE, true, [&]() { m_creature->SetVisibility(VISIBILITY_OFF); });
+        AddCustomAction(OURO_RESTORE_FACING, true, [&]() { RestoreFacing(); });
     }
 
-    ScriptedInstance* m_instance;
-    int32 m_rangeCheckState;
-    bool m_firstMound;
-    uint32 m_burrowCounter;
-    ObjectGuid m_base;
+    instance_temple_of_ahnqiraj* m_instance;
+    Position m_home;
+    GuidVector m_submergeMounds;
+    OuroPhase m_phase = OuroPhase::Emerging;
+    ObjectGuid m_sandBlastTarget;
+    uint32 m_noMeleeSeconds = 0;
+    bool m_enraged = false;
 
     void Reset() override
     {
         CombatAI::Reset();
         SetCombatMovement(false);
         SetMeleeEnabled(false);
-
-        m_burrowCounter = 0;
+        SetCombatScriptStatus(true);
+        m_creature->SetImmobilizedState(true);
+        m_phase = OuroPhase::Emerging;
+        m_enraged = false;
+        m_noMeleeSeconds = 0;
+        m_sandBlastTarget.Clear();
+        m_submergeMounds.clear();
     }
 
     void JustRespawned() override
     {
         CombatAI::JustRespawned();
-        m_creature->CastSpell(nullptr, SPELL_SUMMON_BASE, TRIGGERED_OLD_TRIGGERED);
-        m_creature->SetInCombatWithZone();
-        if (!m_creature->IsInCombat()) // noone left alive
-            JustReachedHome(); // handles fail
+        m_home = m_creature->GetPosition();
+        EngagePlayers();
+        ResetTimer(OURO_EMERGE, 300);
     }
 
-    void JustReachedHome() override
+    void EngagePlayers()
     {
-        if (m_instance)
-            m_instance->SetData(TYPE_OURO, FAIL);
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != IN_PROGRESS)
+            return;
 
-        m_creature->ForcedDespawn();
-        if (GameObject* go = m_creature->GetMap()->GetGameObject(m_base))
+        for (Player* player : GetOuroPlayers(*m_creature, *m_instance))
+            m_creature->EngageInCombatWith(player);
+    }
+
+    void EnterEvadeMode() override
+    {
+        // The instance decides whether the entire encounter has lost its players.
+        if (m_phase == OuroPhase::AboveGround)
+            EngagePlayers();
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != IN_PROGRESS)
+            return;
+
+        UpdateTimers(diff, m_creature->IsInCombat());
+        if (m_phase != OuroPhase::AboveGround)
+            return;
+
+        bool const hasVictim = m_creature->SelectHostileTarget();
+        UpdateEventTimers(diff);
+        // With no melee victim, the rooted boss still has to process its ranged abilities.
+        ExecuteActions();
+        if (hasVictim)
         {
-            go->SetLootState(GO_JUST_DEACTIVATED);
-            go->SetForcedDespawn();
+            UpdateSpellLists();
+            DoMeleeAttackIfReady();
         }
     }
 
-    void JustDied(Unit* /*killer*/) override
+    void DamageTaken(Unit* /*dealer*/, uint32& damage, DamageEffectType /*type*/, SpellEntry const* /*spell*/) override
     {
-        if (m_instance)
-            m_instance->SetData(TYPE_OURO, DONE);
-    }
-
-    void JustSummoned(GameObject* go) override
-    {
-        m_base = go->GetObjectGuid();
+        if (m_phase == OuroPhase::Submerged)
+            damage = 0;
     }
 
     void JustSummoned(Creature* summoned) override
     {
-        switch (summoned->GetEntry())
-        {
-            case NPC_DIRT_MOUND:
-                if (m_firstMound)
-                    summoned->CastSpell(nullptr, SPELL_SUMMON_OURO_TRIGG, TRIGGERED_OLD_TRIGGERED);
-                else
-                    summoned->CastSpell(nullptr, SPELL_SCARABS_PERIODIC, TRIGGERED_OLD_TRIGGERED);
-                m_firstMound = false;
-                break;
-        }
+        if (summoned->GetEntry() != NPC_OURO_DIRT_MOUND)
+            return;
+
+        if (m_phase == OuroPhase::Submerged)
+            m_submergeMounds.push_back(summoned->GetObjectGuid());
+        else if (m_enraged)
+            summoned->CastSpell(nullptr, SPELL_SCARABS_PERIODIC, TRIGGERED_OLD_TRIGGERED);
     }
 
-    void SpellHitTarget(Unit* target, const SpellEntry* spell) override
+    bool IsTargetingRestricted() override
     {
-        if (spell->Id == SPELL_SANDBLAST)
+        return bool(m_sandBlastTarget) || CombatAI::IsTargetingRestricted();
+    }
+
+    void SpellHitTarget(Unit* target, SpellEntry const* spell, SpellMissInfo miss) override
+    {
+        if (spell->Id == SPELL_SANDBLAST && miss == SPELL_MISS_NONE)
             m_creature->getThreatManager().modifyThreatPercent(target, -100);
+    }
+
+    void RestoreFacing()
+    {
+        m_sandBlastTarget.Clear();
+        if (m_phase == OuroPhase::AboveGround)
+            if (Unit* victim = m_creature->GetVictim())
+            {
+                m_creature->SetTarget(victim);
+                m_creature->SetInFront(victim);
+            }
     }
 
     void Burrow()
     {
-        if (DoCastSpellIfCan(nullptr, SPELL_SUBMERGE_VISUAL) == CAST_OK)
-        {
-            SetCombatScriptStatus(true);
-            SetMeleeEnabled(false);
-            DoCastSpellIfCan(nullptr, SPELL_SUMMON_OURO_MOUNDS, CAST_TRIGGERED);
-            DoCastSpellIfCan(nullptr, SPELL_SUMMON_TRIGGER, CAST_TRIGGERED);
+        if (m_enraged || m_creature->GetHealthPercent() <= 20.0f ||
+            DoCastSpellIfCan(nullptr, SPELL_SUBMERGE_VISUAL) != CAST_OK)
+            return;
 
-            m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE);
-            m_creature->ForcedDespawn(2000);
-            DisableCombatAction(OURO_SUBMERGE);
-            DisableCombatAction(OURO_NO_MELEE_BURROW);
-            if (GameObject* go = m_creature->GetMap()->GetGameObject(m_base))
-            {
-                go->SetLootState(GO_JUST_DEACTIVATED);
-                go->SetForcedDespawn();
-            }
-        }
+        m_phase = OuroPhase::Submerged;
+        SetCombatScriptStatus(true);
+        SetMeleeEnabled(false);
+        m_creature->AttackStop();
+        m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE | UNIT_FLAG_SPAWNING);
+        m_creature->getThreatManager().modifyAllThreatPercent(-100, true);
+        m_creature->CastSpell(nullptr, SPELL_SUMMON_OURO_MOUNDS, TRIGGERED_OLD_TRIGGERED);
+        m_instance->RemoveOuroBase();
+        ResetTimer(OURO_HIDE, 2000);
+        ResetTimer(OURO_EMERGE, 30000);
     }
 
-    void HandleSpawnDelay()
+    void Emerge()
     {
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != IN_PROGRESS)
+            return;
+
+        auto players = GetOuroPlayers(*m_creature, *m_instance);
+        if (players.empty())
+        {
+            m_instance->SetData(TYPE_OURO, FAIL);
+            return;
+        }
+
+        if (m_phase == OuroPhase::Submerged)
+        {
+            // One live mound in the room brings Ouro back. The other mounds erupt into scarabs.
+            Creature* carrier = nullptr;
+            Position destination = m_home;
+            for (ObjectGuid guid : m_submergeMounds)
+                if (Creature* mound = m_creature->GetMap()->GetCreature(guid);
+                    mound && mound->IsAlive() && m_instance->IsInsideOuroRoom(*mound))
+                {
+                    carrier = mound;
+                    destination = mound->GetPosition();
+                    break;
+                }
+
+            for (ObjectGuid guid : m_submergeMounds)
+            {
+                if (Creature* mound = m_creature->GetMap()->GetCreature(guid); mound && mound->IsAlive())
+                {
+                    if (mound != carrier && m_instance->IsInsideOuroRoom(*mound))
+                        mound->CastSpell(nullptr, SPELL_SUMMON_SCARABS, TRIGGERED_OLD_TRIGGERED);
+                    mound->ForcedDespawn();
+                }
+            }
+            m_submergeMounds.clear();
+            m_creature->NearTeleportTo(destination.x, destination.y, destination.z, destination.o);
+        }
+
+        m_phase = OuroPhase::Emerging;
+        m_creature->RemoveAurasDueToSpell(SPELL_SUBMERGE_VISUAL);
+        m_creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE | UNIT_FLAG_SPAWNING);
+        m_creature->SetVisibility(VISIBILITY_ON);
+        m_creature->CastSpell(nullptr, SPELL_SUMMON_BASE, TRIGGERED_OLD_TRIGGERED);
+        m_creature->CastSpell(nullptr, SPELL_BIRTH_SPAWN, TRIGGERED_OLD_TRIGGERED);
+        if (GameObject* base = m_instance->GetSingleGameObjectFromStorage(GO_SANDWORM_BASE, true))
+            base->SendGameObjectCustomAnim(base->GetObjectGuid());
+
+        for (Player* player : players)
+            if (m_creature->GetDistance(player, true, DIST_CALC_NONE) <= GROUND_RUPTURE_RANGE * GROUND_RUPTURE_RANGE)
+                m_creature->CastSpell(player, SPELL_GROUND_RUPTURE, TRIGGERED_OLD_TRIGGERED);
+
+        EngagePlayers();
+        m_noMeleeSeconds = 0;
+        ResetCombatAction(OURO_SUBMERGE, 90000);
+        ResetCombatAction(OURO_SAND_BLAST, 25000);
+        ResetCombatAction(OURO_SWEEP, 20000);
+        ResetCombatAction(OURO_DOUBLE_ATTACK, urand(1000, 10000));
+        ResetCombatAction(OURO_CHECK_MELEE, 1000);
+        ResetTimer(OURO_ENABLE_ATTACK, 4000);
+    }
+
+    void EnableAttack()
+    {
+        m_phase = OuroPhase::AboveGround;
         SetMeleeEnabled(true);
         SetCombatScriptStatus(false);
-        AttackClosestEnemy();
-        if (m_creature->GetVictim())
-            DoCastSpellIfCan(m_creature->GetVictim(), SPELL_GROUND_RUPTURE);
+    }
+
+    bool HasPlayerInMelee() const
+    {
+        for (Player const* player : GetOuroPlayers(*m_creature, *m_instance))
+            if (m_creature->CanReachWithMeleeAttack(player))
+                return true;
+        return false;
+    }
+
+    std::vector<Player*> GetRangedTargets(uint32 spellId) const
+    {
+        SpellEntry const* spell = sSpellTemplate.LookupEntry<SpellEntry>(spellId);
+        if (!spell)
+            return {};
+
+        float const range = GetSpellMaxRange(sSpellRangeStore.LookupEntry(spell->rangeIndex));
+        auto players = GetOuroPlayers(*m_creature, *m_instance);
+        players.erase(std::remove_if(players.begin(), players.end(), [&](Player const* player)
+        {
+            return !m_creature->CanAttackSpell(player, spell) || !m_creature->IsWithinLOSInMap(player) ||
+                m_creature->GetDistance(player, true, DIST_CALC_COMBAT_REACH) > range;
+        }), players.end());
+        return players;
+    }
+
+    Player* GetSandBlastTarget() const
+    {
+        Player* target = nullptr;
+        float highestThreat = -1.0f;
+        for (Player* player : GetRangedTargets(SPELL_SANDBLAST))
+        {
+            float const threat = m_creature->getThreatManager().getThreat(player, true);
+            if (threat > highestThreat)
+            {
+                highestThreat = threat;
+                target = player;
+            }
+        }
+        return target;
     }
 
     void ExecuteAction(uint32 action) override
     {
         switch (action)
         {
-            case OURO_SPAWN:
-            {
-                DoCastSpellIfCan(nullptr, SPELL_BIRTH_SPAWN);
-                if (m_creature->GetUInt32Value(UNIT_CREATED_BY_SPELL))
-                {
-                    if (Creature* trigger = GetClosestCreatureWithEntry(m_creature, NPC_OURO_TRIGGER, 100.f)) // if not sufficient in the future, do using SPELL_SET_OURO_HEALTH
-                        m_creature->SetHealthPercent(static_cast<npc_ouro_triggerAI*>(trigger->AI())->m_ouroHealth);
-                }
-                else
-                {
-                    if (m_instance)
-                        m_instance->SetData(TYPE_OURO, IN_PROGRESS);                    
-                }
-                SetCombatScriptStatus(true);
-                if (GameObject* go = m_creature->GetMap()->GetGameObject(m_base))
-                    go->SendGameObjectCustomAnim(m_base);
-                ResetTimer(OURO_SPAWN_DELAY_ATTACK, 4000);
-                DisableCombatAction(action);
-                break;
-            }
             case OURO_ENRAGE:
-            {
-                if (m_creature->GetHealthPercent() < 20.0f)
+                if (m_creature->GetHealthPercent() <= 20.0f &&
+                    DoCastSpellIfCan(nullptr, SPELL_BERSERK, CAST_TRIGGERED) == CAST_OK)
                 {
-                    if (DoCastSpellIfCan(nullptr, SPELL_BERSERK) == CAST_OK)
-                    {
-                        m_firstMound = false; // in order to avoid spawning more ouros
-                        ResetCombatAction(OURO_BOULDER, 500);
-                        SetActionReadyStatus(action, false);
-                        DisableCombatAction(OURO_SUBMERGE);
-                        DisableCombatAction(OURO_NO_MELEE_BURROW);
-                        return;
-                    }
+                    m_enraged = true;
+                    DisableCombatAction(OURO_SUBMERGE);
+                    DisableCombatAction(OURO_CHECK_MELEE);
+                    ResetCombatAction(OURO_BOULDER, 500);
+                    SetActionReadyStatus(action, false);
                 }
                 break;
-            }
             case OURO_SUBMERGE:
-            {
                 Burrow();
                 break;
-            }
             case OURO_SAND_BLAST:
-            {
-                if (DoCastSpellIfCan(nullptr, SPELL_SANDBLAST) == CAST_OK)
-                    ResetCombatAction(action, 25000);
+                if (Player* target = GetSandBlastTarget())
+                {
+                    m_sandBlastTarget = target->GetObjectGuid();
+                    m_creature->SetInFront(target);
+                    if (DoCastSpellIfCan(target, SPELL_SANDBLAST) == CAST_OK)
+                    {
+                        m_creature->SetTarget(target);
+                        ResetTimer(OURO_RESTORE_FACING, 2100);
+                        ResetCombatAction(action, 25000);
+                    }
+                    else
+                        RestoreFacing();
+                }
                 break;
-            }
             case OURO_SWEEP:
-            {
                 if (DoCastSpellIfCan(nullptr, SPELL_SWEEP) == CAST_OK)
                     ResetCombatAction(action, 20000);
                 break;
-            }
             case OURO_DOUBLE_ATTACK:
-            {
                 if (DoCastSpellIfCan(nullptr, SPELL_DOUBLE_ATTACK) == CAST_OK)
                     ResetCombatAction(action, urand(7000, 13000));
                 break;
-            }
             case OURO_BOULDER:
             {
                 uint32 timer = 500;
-                if (m_creature->GetVictim() && m_creature->CanReachWithMeleeAttack(m_creature->GetVictim()))
-                    m_rangeCheckState = -1;
-                else
+                if (!HasPlayerInMelee())
                 {
-                    ++m_rangeCheckState;
-                    if (m_rangeCheckState > 1)
-                        if (Unit* target = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, SPELL_BOULDER, SELECT_FLAG_PLAYER))
-                            if (DoCastSpellIfCan(target, SPELL_BOULDER) == CAST_OK)
-                                timer = 2500;
+                    auto players = GetRangedTargets(SPELL_BOULDER);
+                    if (!players.empty() && DoCastSpellIfCan(players[urand(0, players.size() - 1)], SPELL_BOULDER) == CAST_OK)
+                        timer = 2500;
                 }
                 ResetCombatAction(action, timer);
                 break;
             }
-            case OURO_NO_MELEE_BURROW:
-            {
-                if (m_creature->GetVictim() && m_creature->CanReachWithMeleeAttack(m_creature->GetVictim()))
-                    m_burrowCounter = 0;
-                else
-                {
-                    ++m_burrowCounter;
-                    if (m_burrowCounter >= 10)
-                        Burrow();
-                }
+            case OURO_CHECK_MELEE:
+                if (HasPlayerInMelee())
+                    m_noMeleeSeconds = 0;
+                else if (++m_noMeleeSeconds >= OURO_NO_MELEE_SECONDS)
+                    Burrow();
                 ResetCombatAction(action, 1000);
                 break;
-            }
         }
     }
 };
 
 struct npc_ouro_spawnerAI : public Scripted_NoMovementAI
 {
-    npc_ouro_spawnerAI(Creature* creature) : Scripted_NoMovementAI(creature) {Reset();}
+    npc_ouro_spawnerAI(Creature* creature) : Scripted_NoMovementAI(creature),
+        m_instance(static_cast<instance_temple_of_ahnqiraj*>(creature->GetInstanceData()))
+    {
+        Reset();
+    }
 
-    bool m_bHasSummoned;
+    instance_temple_of_ahnqiraj* m_instance;
+    uint32 m_approachTimer = 500;
 
     void Reset() override
     {
-        m_bHasSummoned = false;
-
+        m_approachTimer = 500;
         DoCastSpellIfCan(nullptr, SPELL_DIRTMOUND_PASSIVE, CAST_AURA_NOT_PRESENT | CAST_TRIGGERED);
     }
 
-    void Aggro(Unit* /*who*/) override
+    void StartEncounter()
     {
-        if (!m_bHasSummoned)
-        {
-            m_creature->SummonCreature(NPC_OURO, m_creature->GetPositionX(), m_creature->GetPositionY(), m_creature->GetPositionZ(), m_creature->GetOrientation(), TEMPSPAWN_DEAD_DESPAWN, 0, true);
-            m_bHasSummoned = true;
-        }
-    }
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != NOT_STARTED)
+            return;
 
-    void JustSummoned(Creature* summoned) override
-    {
-        // Despawn when Ouro is spawned
-        if (summoned->GetEntry() == NPC_OURO)
-        {
+        m_instance->SetData(TYPE_OURO, IN_PROGRESS);
+        Position const home = m_creature->GetPosition();
+        if (m_creature->SummonCreature(NPC_OURO, home.x, home.y, home.z, home.o, TEMPSPAWN_DEAD_DESPAWN, 0, true))
             m_creature->ForcedDespawn();
-            m_creature->SetRespawnDelay(604800);
-        }
+        else
+            m_instance->SetData(TYPE_OURO, FAIL);
     }
 
-    void UpdateAI(const uint32 /*uiDiff*/) override { }
+    void Aggro(Unit* /*who*/) override { StartEncounter(); }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != NOT_STARTED)
+            return;
+
+        if (m_approachTimer > diff)
+        {
+            m_approachTimer -= diff;
+            return;
+        }
+        m_approachTimer = 500;
+
+        // Loading a restored spawner may not produce a new aggro notification for players already nearby.
+        for (Player* player : GetOuroPlayers(*m_creature, *m_instance))
+        {
+            float const distance = m_creature->GetAttackDistance(player);
+            if (distance > 0.0f && m_creature->IsWithinDistInMap(player, distance) && m_creature->IsWithinLOSInMap(player))
+            {
+                StartEncounter();
+                return;
+            }
+        }
+    }
 };
 
 struct npc_ouro_moundAI : public ScriptedAI
 {
-    npc_ouro_moundAI(Creature* creature) : ScriptedAI(creature, 0)
+    npc_ouro_moundAI(Creature* creature) : ScriptedAI(creature, 0),
+        m_instance(static_cast<instance_temple_of_ahnqiraj*>(creature->GetInstanceData()))
     {
         SetReactState(REACT_DEFENSIVE);
-        AddCustomAction(1, true, [&]() { PickNewTarget(); });
+        AddCustomAction(0, 1000u, [&]() { PickNewTarget(); });
     }
+
+    instance_temple_of_ahnqiraj* m_instance;
 
     void Reset() override
     {
         DoCastSpellIfCan(nullptr, SPELL_DIRTMOUND_PASSIVE, CAST_AURA_NOT_PRESENT | CAST_TRIGGERED);
     }
 
-    void EnterEvadeMode() override
-    {
-        if (m_creature->GetInstanceData() && m_creature->HasAura(SPELL_SUMMON_OURO_TRIGG))
-            static_cast<ScriptedInstance*>(m_creature->GetInstanceData())->SetData(TYPE_OURO, FAIL);
-        ScriptedAI::EnterEvadeMode();
-        m_creature->ForcedDespawn(1000); // despawn on wipe
-    }
-
-    void JustSummoned(Creature* summoned) override
-    {
-        m_creature->ForcedDespawn(1);
-    }
-
     void PickNewTarget()
     {
-        m_creature->SetInCombatWithZone();
-        DoResetThreat();
-        if (Unit* target = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, nullptr, SELECT_FLAG_PLAYER))
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != IN_PROGRESS)
+            return;
+
+        auto players = GetOuroPlayers(*m_creature, *m_instance);
+        if (!players.empty())
         {
+            Player* target = players[urand(0, players.size() - 1)];
+            m_creature->getThreatManager().modifyAllThreatPercent(-100, true);
             m_creature->AddThreat(target, 1000000.f);
             AttackStart(target);
         }
-        ResetTimer(1, urand(5000, 10000));
-    }
-
-    void JustRespawned() override
-    {
-        ScriptedAI::JustRespawned();
-        ResetTimer(1, 1000); // delayed first target
+        ResetTimer(0, urand(5000, 10000));
     }
 };
 
-enum OuroScarabActions
-{
-    OURO_SCARAB_ACTION_MAX,
-    OURO_SCARAB_DELAYED_ATTACK,
-};
-
-// TODO: verify 20477
 struct OuroScarab : public CombatAI
 {
-    OuroScarab(Creature* creature) : CombatAI(creature, OURO_SCARAB_ACTION_MAX)
+    OuroScarab(Creature* creature) : CombatAI(creature, 0),
+        m_instance(static_cast<instance_temple_of_ahnqiraj*>(creature->GetInstanceData()))
     {
-        SetReactState(REACT_DEFENSIVE);
-        AddCustomAction(OURO_SCARAB_DELAYED_ATTACK, 4000u, [&]() {HandleDelayedAttack(); });
+        SetReactState(REACT_PASSIVE);
+        AddCustomAction(0, 4000u, [&]() { UpdateFixate(); });
     }
+
+    instance_temple_of_ahnqiraj* m_instance;
+    ObjectGuid m_target;
 
     void JustRespawned() override
     {
@@ -415,64 +506,72 @@ struct OuroScarab : public CombatAI
         m_creature->SetCorpseDelay(5);
     }
 
-    void HandleDelayedAttack()
+    void UpdateFixate()
     {
-        SetReactState(REACT_AGGRESSIVE);
-        m_creature->SetInCombatWithZone();
-        if (Unit* target = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0))
+        if (!m_instance || m_instance->GetData(TYPE_OURO) != IN_PROGRESS)
+            return;
+
+        Player* target = m_creature->GetMap()->GetPlayer(m_target);
+        if (!target || !m_instance->IsOuroParticipant(*target))
         {
-            m_creature->AddThreat(target, 1000000.f);
-            AttackStart(target);
+            m_creature->FixateTarget(nullptr);
+            m_target.Clear();
+            auto players = GetOuroPlayers(*m_creature, *m_instance);
+            if (!players.empty())
+            {
+                target = players[urand(0, players.size() - 1)];
+                m_target = target->GetObjectGuid();
+                SetReactState(REACT_AGGRESSIVE);
+                AttackStart(target);
+                m_creature->FixateTarget(target);
+            }
         }
+        ResetTimer(0, 1000);
     }
 
-    void EnterEvadeMode() override
-    {
-        ScriptedAI::EnterEvadeMode();
-        m_creature->ForcedDespawn(1000); // despawn on wipe
-    }
-
-    void ExecuteAction(uint32 action) override
-    {
-    }
+    void ExecuteAction(uint32 /*action*/) override {}
 };
 
 struct PeriodicScarabTrigger : public AuraScript
 {
     void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
     {
-        data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_SUMMON_SCARABS);
-        data.caster = aura->GetTarget();
-        data.target = nullptr;
+        if (!aura->GetTarget()->IsCreature() || aura->GetTarget()->GetEntry() != NPC_OURO_DIRT_MOUND)
+            return;
+
+        auto* mound = static_cast<Creature*>(aura->GetTarget());
+        if (auto* instance = dynamic_cast<instance_temple_of_ahnqiraj*>(mound->GetInstanceData());
+            instance && instance->GetData(TYPE_OURO) == IN_PROGRESS)
+        {
+            data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_SUMMON_SCARABS);
+            data.caster = mound;
+            data.target = nullptr;
+            mound->ForcedDespawn(1);
+        }
     }
 };
 
 void AddSC_boss_ouro()
 {
-    Script* pNewScript = new Script;
-    pNewScript->Name = "boss_ouro";
-    pNewScript->GetAI = &GetNewAIInstance<boss_ouroAI>;
-    pNewScript->RegisterSelf();
+    Script* script = new Script;
+    script->Name = "boss_ouro";
+    script->GetAI = &GetNewAIInstance<boss_ouroAI>;
+    script->RegisterSelf();
 
-    pNewScript = new Script;
-    pNewScript->Name = "npc_ouro_spawner";
-    pNewScript->GetAI = &GetNewAIInstance<npc_ouro_spawnerAI>;
-    pNewScript->RegisterSelf();
+    script = new Script;
+    script->Name = "npc_ouro_spawner";
+    script->GetAI = &GetNewAIInstance<npc_ouro_spawnerAI>;
+    script->RegisterSelf();
 
-    pNewScript = new Script;
-    pNewScript->Name = "npc_ouro_mound";
-    pNewScript->GetAI = &GetNewAIInstance<npc_ouro_moundAI>;
-    pNewScript->RegisterSelf();
+    script = new Script;
+    script->Name = "npc_ouro_mound";
+    script->GetAI = &GetNewAIInstance<npc_ouro_moundAI>;
+    script->RegisterSelf();
 
-    pNewScript = new Script;
-    pNewScript->Name = "npc_ouro_trigger";
-    pNewScript->GetAI = &GetNewAIInstance<npc_ouro_triggerAI>;
-    pNewScript->RegisterSelf();
-
-    pNewScript = new Script;
-    pNewScript->Name = "npc_ouro_scarab";
-    pNewScript->GetAI = &GetNewAIInstance<OuroScarab>;
-    pNewScript->RegisterSelf();
+    script = new Script;
+    script->Name = "npc_ouro_scarab";
+    script->GetAI = &GetNewAIInstance<OuroScarab>;
+    script->RegisterSelf();
 
     RegisterSpellScript<PeriodicScarabTrigger>("spell_periodic_scarab_trigger");
 }
