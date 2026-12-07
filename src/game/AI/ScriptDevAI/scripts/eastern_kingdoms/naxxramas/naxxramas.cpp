@@ -212,12 +212,23 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
     }
 }
 
+static void SetAnubEntranceState(GameObject* door, uint32 encounter)
+{
+    door->SetGoState(encounter == FAIL || encounter == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
+    if (encounter == IN_PROGRESS)
+        door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
+    else
+        door->RemoveFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
     {
         // Arachnid Quarter
         case GO_ARAC_ANUB_DOOR:
+            if (m_auiEncounter[TYPE_ANUB_REKHAN] != NOT_STARTED)
+                SetAnubEntranceState(gameObject, m_auiEncounter[TYPE_ANUB_REKHAN]);
             break;
         case GO_ARAC_ANUB_GATE:
             if (m_auiEncounter[TYPE_ANUB_REKHAN] == DONE)
@@ -349,6 +360,12 @@ void instance_naxxramas::OnCreatureDeath(Creature* creature)
 {
     switch (creature->GetEntry())
     {
+        case NPC_CRYPT_GUARD:
+            if (m_auiEncounter[TYPE_ANUB_REKHAN] == IN_PROGRESS)
+                if (Creature* anub = GetSingleCreatureFromStorage(NPC_ANUB_REKHAN, true))
+                    if (anub->AI())
+                        anub->AI()->ReceiveAIEvent(AI_EVENT_CUSTOM_A, creature, creature, 0);
+            break;
         case NPC_MR_BIGGLESWORTH:
             if (m_auiEncounter[TYPE_KELTHUZAD] != DONE)
                 if (Creature* kt = GetSingleCreatureFromStorage(NPC_KELTHUZAD, true))
@@ -426,9 +443,10 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
     {
         case TYPE_ANUB_REKHAN:
             m_auiEncounter[type] = data;
-            DoUseDoorOrButton(GO_ARAC_ANUB_DOOR);
-            if (data == DONE)
-                DoUseDoorOrButton(GO_ARAC_ANUB_GATE);
+            if (GameObject* door = GetSingleGameObjectFromStorage(GO_ARAC_ANUB_DOOR))
+                SetAnubEntranceState(door, data);
+            if (GameObject* gate = GetSingleGameObjectFromStorage(GO_ARAC_ANUB_GATE))
+                gate->SetGoState(data == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case TYPE_FAERLINA:
             DoUseDoorOrButton(GO_ARAC_FAER_WEB);

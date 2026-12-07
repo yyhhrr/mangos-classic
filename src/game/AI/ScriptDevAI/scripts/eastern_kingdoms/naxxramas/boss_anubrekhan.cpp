@@ -17,7 +17,7 @@
 /* ScriptData
 SDName: Boss_Anubrekhan
 SD%Complete: 99
-SDComment: Corpse Scarabs summon from dead Crypt Guard may need improvement: timer and spell logic
+SDComment: Crypt Guard corpses are eligible for scarabs after a delay if Anub'Rekhan is in range.
 SDCategory: Naxxramas
 EndScriptData
 
@@ -25,6 +25,7 @@ EndScriptData
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Spells/SpellMgr.h"
 #include "naxxramas.h"
 
 enum
@@ -47,9 +48,10 @@ enum
     SPELL_SUMMON_GUARD          = 29508,                    // Summons 1 Crypt Guard at targeted location
     SPELL_DESPAWN_GUARDS        = 29379,                    // Remove all Crypt Guards and Corpse Scarabs
     SPELL_SPAWN_CORPSE_SCARABS  = 28961,                    // Trigger 28864 Summon 10 Corpse Scarabs from dead Crypt Guard
-//  SPELL_DELAY_SUMMON_SCARABS1 = 28992,                    // Probably used to prevent two dead Crypt Guards to explode in a short time
-//  SPELL_DELAY_SUMMON_SCARABS2 = 28994,                    // Probably used to prevent two dead Crypt Guards to explode in a short time by triggering same spell cooldown than 28961
+    SPELL_SUMMON_TEN_SCARABS    = 28864,
 };
+
+static constexpr auto CRYPT_GUARD_SCARAB_DELAY = std::chrono::seconds(5);
 
 static const DialogueEntry introDialogue[] =
 {
@@ -60,35 +62,27 @@ static const DialogueEntry introDialogue[] =
     {SAY_GREET5,  NPC_ANUB_REKHAN,  0},
 };
 
-enum AnubRekhanActions
-{
-    ANUBREKHAN_ACTIONS_MAX,
-    ANUBREKHAN_SUMMON,
-};
-
 struct boss_anubrekhanAI : public BossAI
 {
-    boss_anubrekhanAI(Creature* creature) : BossAI(creature, ANUBREKHAN_ACTIONS_MAX),
+    boss_anubrekhanAI(Creature* creature) : BossAI(creature, 0),
         m_instance(static_cast<instance_naxxramas*>(creature->GetInstanceData())), m_introDialogue(introDialogue), m_hasDoneIntro(false)
     {
         SetDataType(TYPE_ANUB_REKHAN);
         AddOnAggroText(SAY_AGGRO1, SAY_AGGRO2, SAY_AGGRO3);
         AddOnKillText(SAY_SLAY);
         m_introDialogue.InitializeDialogueHelper(m_instance);
-        AddCustomAction(ANUBREKHAN_SUMMON, true, [&]()
-        {
-            DoCastSpellIfCan(nullptr, SPELL_SUMMON_GUARD);
-        });
     }
 
     instance_naxxramas* m_instance;
     DialogueHelper m_introDialogue;
 
     bool m_hasDoneIntro;
+    std::map<ObjectGuid, TimePoint> m_guardCorpses;
 
     void Reset() override
     {
         BossAI::Reset();
+        m_guardCorpses.clear();
 
         DoCastSpellIfCan(nullptr, SPELL_DOUBLE_ATTACK, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
     }
@@ -115,21 +109,68 @@ struct boss_anubrekhanAI : public BossAI
 
     void EnterEvadeMode() override
     {
+        if (IsReturningHome())
+            return;
+
         // We despawn the guardians before entering evade mode to prevent despawning also the static adds that are linked to respawn on evade
         DoCastSpellIfCan(nullptr, SPELL_DESPAWN_GUARDS, CAST_TRIGGERED);
 
         BossAI::EnterEvadeMode();
     }
 
-    void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
+    void JustDied(Unit* killer) override
     {
-        if (spellInfo->Id == SPELL_LOCUSTSWARM)
-            ResetTimer(ANUBREKHAN_SUMMON, 3000);
+        m_guardCorpses.clear();
+        BossAI::JustDied(killer);
+    }
+
+    void SpellHitTarget(Unit* target, SpellEntry const* spellInfo, SpellMissInfo missInfo) override
+    {
+        if (spellInfo->Id == SPELL_LOCUSTSWARM && target == m_creature && missInfo == SPELL_MISS_NONE &&
+                m_instance && m_instance->GetData(TYPE_ANUB_REKHAN) == IN_PROGRESS)
+            DoCastSpellIfCan(nullptr, SPELL_SUMMON_GUARD, CAST_TRIGGERED);
+    }
+
+    void ReceiveAIEvent(AIEventType eventType, Unit* /*sender*/, Unit* invoker, uint32 /*miscValue*/) override
+    {
+        if (eventType == AI_EVENT_CUSTOM_A && invoker && invoker->GetEntry() == NPC_CRYPT_GUARD)
+            m_guardCorpses.emplace(invoker->GetObjectGuid(), m_creature->GetMap()->GetCurrentClockTime() + CRYPT_GUARD_SCARAB_DELAY);
+    }
+
+    bool CanRaiseScarabs(Unit const* target) const
+    {
+        if (!target || !target->IsCreature() || !static_cast<Creature const*>(target)->IsCorpse())
+            return false;
+
+        auto corpse = m_guardCorpses.find(target->GetObjectGuid());
+        return corpse != m_guardCorpses.end() && corpse->second <= m_creature->GetMap()->GetCurrentClockTime();
+    }
+
+    void CorpseRaised(ObjectGuid guid)
+    {
+        m_guardCorpses.erase(guid);
     }
 
     void UpdateAI(const uint32 diff) override
     {
         m_introDialogue.DialogueUpdate(diff);
+        if (!m_guardCorpses.empty())
+        {
+            auto const now = m_creature->GetMap()->GetCurrentClockTime();
+            if (SpellEntry const* spell = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_SPAWN_CORPSE_SCARABS))
+            {
+                float const range = GetSpellRadius(sSpellRadiusStore.LookupEntry(spell->EffectRadiusIndex[EFFECT_INDEX_0]));
+                // Corpses missed at the end of the delay cannot be raised on a later pass through the room.
+                std::erase_if(m_guardCorpses, [&](auto const& corpse)
+                {
+                    if (corpse.second > now)
+                        return false;
+
+                    Creature const* guard = m_creature->GetMap()->GetCreature(corpse.first);
+                    return !guard || !guard->IsCorpse() || !m_creature->IsWithinDistInMap(guard, range);
+                });
+            }
+        }
         BossAI::UpdateAI(diff);
     }
 };
@@ -155,15 +196,31 @@ bool GOUse_go_anub_door(Player* /*player*/, GameObject* go)
 // 28961 - Summon Corpse Scarabs
 struct SummonCorpseScarabs : public SpellScript
 {
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effIdx*/) const override
+    {
+        auto const* ai = dynamic_cast<boss_anubrekhanAI const*>(spell->GetCaster()->AI());
+        return ai && ai->CanRaiseScarabs(target);
+    }
+
     void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
     {
-        Unit* unitTarget = spell->GetUnitTarget();
-        if (unitTarget->IsAlive())
+        auto* ai = dynamic_cast<boss_anubrekhanAI*>(spell->GetCaster()->AI());
+        Unit* target = spell->GetUnitTarget();
+        if (!ai || !ai->CanRaiseScarabs(target))
             return;
 
-        unitTarget->CastSpell(nullptr, 28864, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, spell->GetTrueCaster()->GetObjectGuid());  // Actual summoning spell
-        if (unitTarget->IsCreature())
-            static_cast<Creature*>(unitTarget)->ForcedDespawn(2000);
+        if (target->CastSpell(nullptr, SPELL_SUMMON_TEN_SCARABS, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, spell->GetTrueCaster()->GetObjectGuid()) != SPELL_CAST_OK)
+            return;
+
+        auto* guard = static_cast<Creature*>(target);
+        ai->CorpseRaised(guard->GetObjectGuid());
+        auto const decay = guard->GetCorpseDecayTimer();
+        guard->m_events.AddEvent(new UnitLambdaEvent(*guard, [decay](Unit& unit)
+        {
+            auto& corpse = static_cast<Creature&>(unit);
+            if (corpse.IsCorpse() && corpse.GetCorpseDecayTimer() == decay)
+                corpse.ForcedDespawn();
+        }), guard->m_events.CalculateTime(2000));
     }
 };
 

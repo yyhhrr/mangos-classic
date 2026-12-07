@@ -74,6 +74,7 @@ enum
     NPC_FAERLINA                = 15953,
     NPC_NAXXRAMAS_CULTIST       = 15980,
     NPC_NAXXRAMAS_ACOLYTE       = 15981,
+    NPC_CRYPT_GUARD             = 16573,
     NPC_CORPSE_SCARAB           = 16698,
 
     NPC_ZOMBIE_CHOW             = 16360,
