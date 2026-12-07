@@ -453,12 +453,7 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recv_data)
     m_anticheat->OrderAck(opcode, counter);
     /*----------------*/
 
-    // Process anticheat checks, remember client-side speed ...
-    if (_player->IsSelfMover() && !m_anticheat->SpeedChangeAck(movementInfo, recv_data, newspeed))
-        return;
-
-    // client ACK send one packet for mounted/run case and need skip all except last from its
-    // in other cases anti-cheat check can be fail in false case
+    // Run and mounted movement share the run speed order.
     UnitMoveType move_type;
     UnitMoveType force_move_type;
 
@@ -477,46 +472,77 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recv_data)
             return;
     }
 
-    // skip all forced speed changes except last and unexpected
-    // in run/mounted case used one ACK and it must be skipped.m_forced_speed_changes[MOVE_RUN} store both.
-    // counted before the movement is checked: a refused acknowledgement still answers its order
-    bool moreSpeedChangesPending = false;
-    if (_player->m_forced_speed_changes[force_move_type] > 0)
+    auto& speedChanges = _player->m_forcedSpeedChanges[force_move_type];
+    auto findOrder = [&]()
     {
-        --_player->m_forced_speed_changes[force_move_type];
-        moreSpeedChangesPending = _player->m_forced_speed_changes[force_move_type] > 0;
+        return std::find_if(speedChanges.begin(), speedChanges.end(), [counter, guid](ForcedSpeedChange const& change)
+        {
+            return change.counter == counter && change.guid == guid;
+        });
+    };
+    auto const itr = findOrder();
+    if (itr == speedChanges.end())
+    {
+        BASIC_LOG("Player %s from account id %u kicked for unknown %s (counter %u, %s)",
+            _player->GetName(), _player->GetSession()->GetAccountId(), recv_data.GetOpcodeName(), counter, guid.GetString().c_str());
+        _player->GetSession()->KickPlayer();
+        return;
     }
 
-    Unit* mover = _player->GetMover();
+    ForcedSpeedChange const change = *itr;
+    // FLT_EPSILON might end up not being enough for check vs client
+    float const orderedSpeed = change.rate * baseMoveSpeed[force_move_type];
+    if (std::fabs(newspeed - orderedSpeed) > FLT_EPSILON)
+    {
+        BASIC_LOG("Player %s from account id %u kicked for incorrect speed (must be %f instead %f)",
+            _player->GetName(), _player->GetSession()->GetAccountId(), orderedSpeed, newspeed);
+        _player->GetSession()->KickPlayer();
+        return;
+    }
 
-    if (!ProcessMovementInfo(movementInfo, mover, _player, recv_data))
+    auto findTarget = [&]() -> Unit*
+    {
+        if (guid == _player->GetObjectGuid())
+            return _player;
+        return _player->IsInWorld() ? _player->GetMap()->GetUnit(guid) : nullptr;
+    };
+    Unit* target = findTarget();
+    if (!target || !target->IsSpeedChangePending(change))
+    {
+        speedChanges.erase(itr);
+        return;
+    }
+
+    // Only the current mover can move. A valid speed order still applies if its position is refused.
+    bool const forMover = target == _player->GetMover();
+    bool const movementAccepted = forMover && ProcessMovementInfo(movementInfo, target, _player, recv_data);
+
+    // Relocation can trigger another speed update or remove the unit. Look up the order and target again.
+    if (auto const current = findOrder(); current != speedChanges.end())
+        speedChanges.erase(current);
+
+    target = findTarget();
+    if (!target || !target->IsSpeedChangePending(change))
         return;
 
+    // Run anticheat checks while the old speed is still applied.
+    if (forMover && _player->IsSelfMover() && !m_anticheat->SpeedChangeAck(movementInfo, recv_data, newspeed))
+        return;
+
+    if (!target->ApplyAcknowledgedSpeedChange(change))
+        return;
+
+    // a refused movement, or one sent for a unit the client does not move, is not relayed: the observers get the server position
+    if (!movementAccepted)
+        movementInfo = target->m_movementInfo;
+
+    // only broadcast after speed is applied and validated
     const SpeedOpcodePair& speedOpcodes = SetSpeed2Opc_table[move_type];
     WorldPacket data(speedOpcodes[2], 18);
     data << guid.WriteAsPacked();
     data << movementInfo;
     data << newspeed;
-    mover->SendMessageToAllWhoSeeMeMove(data, _player->GetObjectGuid());
-
-    if (moreSpeedChangesPending)
-        return;
-
-    if (!_player->GetTransport() && fabs(mover->GetSpeed(move_type) - newspeed) > 0.01f)
-    {
-        if (mover->GetSpeed(move_type) > newspeed)        // must be greater - just correct
-        {
-            sLog.outError("%sSpeedChange player %s is NOT correct (must be %f instead %f), force set to correct value",
-                          move_type_name[move_type], _player->GetName(), mover->GetSpeed(move_type), newspeed);
-            mover->SetSpeedRate(move_type, _player->GetSpeedRate(move_type), true);
-        }
-        else                                                // must be lesser - cheating
-        {
-            BASIC_LOG("Player %s from account id %u kicked for incorrect speed (must be %f instead %f)",
-                      _player->GetName(), _player->GetSession()->GetAccountId(), mover->GetSpeed(move_type), newspeed);
-            _player->GetSession()->KickPlayer();
-        }
-    }
+    target->SendMessageToAllWhoSeeMeMove(data, _player->GetObjectGuid());
 }
 
 void WorldSession::HandleSetActiveMoverOpcode(WorldPacket& recv_data)
@@ -845,7 +871,13 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo)
     else                                                    // creature charmed
     {
         if (mover->IsInWorld())
+        {
+            // the creature keeps the movement state its client sends, as a player does, while both place it on the same transport
+            if (movementInfo.GetTransportGuid() == mover->m_movementInfo.GetTransportGuid())
+                mover->m_movementInfo = movementInfo;
+
             mover->GetMap()->CreatureRelocation((Creature*)mover, movementInfo.GetPos().x, movementInfo.GetPos().y, movementInfo.GetPos().z, movementInfo.GetPos().o);
+        }
     }
 }
 

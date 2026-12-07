@@ -2527,60 +2527,91 @@ bool ChatHandler::HandleNpcDeleteCommand(char* args)
 // move selected creature
 bool ChatHandler::HandleNpcMoveCommand(char* args)
 {
-    uint32 lowguid = 0;
     Player* player = m_session->GetPlayer();
+    Map* map = player->GetMap();
+    Creature* creature = getSelectedCreature();
+    uint32 dbGuid = creature ? creature->GetDbGuid() : 0;
+    // number or [name] Shift-click form |color|Hcreature:creature_guid|h[name]|h|r
+    if (!creature && !ExtractUint32KeyFromLink(&args, "Hcreature", dbGuid))
+        return false;
 
-    Creature* pCreature = getSelectedCreature();
-    if (!pCreature)
+    CreatureData* data = sObjectMgr.GetCreatureData(dbGuid);
+    if (!data)
     {
-        // number or [name] Shift-click form |color|Hcreature:creature_guid|h[name]|h|r
-        if (!ExtractUint32KeyFromLink(&args, "Hcreature", lowguid))
-            return false;
-
-        CreatureData const* data = sObjectMgr.GetCreatureData(lowguid);
-        if (!data)
-        {
-            PSendSysMessage(LANG_COMMAND_CREATGUIDNOTFOUND, lowguid);
-            SetSentErrorMessage(true);
-            return false;
-        }
-
-        if (player->GetMapId() != data->mapid)
-        {
-            PSendSysMessage(LANG_COMMAND_CREATUREATSAMEMAP, lowguid);
-            SetSentErrorMessage(true);
-            return false;
-        }
-
-        pCreature = player->GetMap()->GetCreature(data->GetObjectGuid(lowguid));
-    }
-    else
-        lowguid = pCreature->GetGUIDLow();
-
-    float x = player->GetPositionX();
-    float y = player->GetPositionY();
-    float z = player->GetPositionZ();
-    float o = player->GetOrientation();
-
-    if (pCreature)
-    {
-        if (CreatureData const* data = sObjectMgr.GetCreatureData(pCreature->GetGUIDLow()))
-        {
-            const_cast<CreatureData*>(data)->posX = x;
-            const_cast<CreatureData*>(data)->posY = y;
-            const_cast<CreatureData*>(data)->posZ = z;
-            const_cast<CreatureData*>(data)->orientation = o;
-        }
-        pCreature->GetMap()->CreatureRelocation(pCreature, x, y, z, o);
-        pCreature->GetMotionMaster()->Initialize();
-        if (pCreature->IsAlive())                           // dead creature will reset movement generator at respawn
-        {
-            pCreature->SetDeathState(JUST_DIED);
-            pCreature->Respawn();
-        }
+        PSendSysMessage(LANG_COMMAND_CREATGUIDNOTFOUND, dbGuid);
+        SetSentErrorMessage(true);
+        return false;
     }
 
-    WorldDatabase.PExecuteLog("UPDATE creature SET position_x = '%f', position_y = '%f', position_z = '%f', orientation = '%f' WHERE guid = '%u'", x, y, z, o, lowguid);
+    if (map->GetId() != data->mapid)
+    {
+        PSendSysMessage(LANG_COMMAND_CREATUREATSAMEMAP, dbGuid);
+        SetSentErrorMessage(true);
+        return false;
+    }
+
+    if (!creature)
+        creature = map->GetCreature(dbGuid);
+
+    Position const position = player->GetPosition();
+    if (!WorldDatabase.PExecuteLog("UPDATE creature SET position_x = '%f', position_y = '%f', position_z = '%f', orientation = '%f' WHERE guid = '%u'",
+                                  position.x, position.y, position.z, position.o, dbGuid))
+        return false;
+
+    CreatureData const previous = *data;
+    CellPair const oldCell = MaNGOS::ComputeCellPair(previous.posX, previous.posY);
+    CellPair const newCell = MaNGOS::ComputeCellPair(position.x, position.y);
+    uint32 const oldCellId = oldCell.y_coord * TOTAL_NUMBER_OF_CELLS_PER_MAP + oldCell.x_coord;
+    uint32 const newCellId = newCell.y_coord * TOTAL_NUMBER_OF_CELLS_PER_MAP + newCell.x_coord;
+    data->posX = position.x;
+    data->posY = position.y;
+    data->posZ = position.z;
+    data->orientation = position.o;
+
+    if (oldCellId != newCellId)
+    {
+        // Keep the existing membership of event, pool and instance spawns when moving the index.
+        if (sObjectMgr.GetCellObjectGuids(data->mapid, oldCellId).creatures.count(dbGuid))
+        {
+            sObjectMgr.RemoveCreatureFromGrid(dbGuid, &previous);
+            sObjectMgr.AddCreatureToGrid(dbGuid, data);
+        }
+
+        auto moveInstanceSpawn = [&](MapPersistentState* state)
+        {
+            if (state->GetCellObjectGuids(oldCellId).creatures.count(dbGuid))
+            {
+                state->RemoveCreatureFromGrid(dbGuid, &previous);
+                state->AddCreatureToGrid(dbGuid, data);
+            }
+        };
+        sMapPersistentStateMgr.DoForAllStatesWithMapId(data->mapid, moveInstanceSpawn);
+    }
+
+    if (creature)
+    {
+        creature->ResetRespawnCoord();
+        map->CreatureRelocation(creature, position.x, position.y, position.z, position.o);
+        creature->GetMotionMaster()->Initialize();
+        if (creature->IsAlive())
+        {
+            creature->SetDeathState(JUST_DIED);
+            creature->Respawn();
+        }
+    }
+    else if (map->IsLoaded(position.x, position.y) &&
+             (sObjectMgr.GetCellObjectGuids(data->mapid, newCellId).creatures.count(dbGuid) ||
+              map->GetPersistentState()->GetCellObjectGuids(newCellId).creatures.count(dbGuid)))
+    {
+        // The destination grid may already be loaded and will not read its spawn index again.
+        uint32 const guid = map->GetSpawnManager().IsEventGuid(dbGuid, HIGHGUID_UNIT) ? 0 : dbGuid;
+        creature = new Creature;
+        if (!creature->LoadFromDB(dbGuid, map, guid, 0))
+            delete creature;
+        else if (BattleGround* bg = map->GetBG())
+            bg->OnObjectDBLoad(creature);
+    }
+
     PSendSysMessage(LANG_COMMAND_CREATUREMOVED);
     return true;
 }

@@ -56,6 +56,7 @@
  #include "Metric/Metric.h"
 #endif
 
+#include <atomic>
 #include <math.h>
 #include <limits>
 #include <array>
@@ -8612,38 +8613,114 @@ struct SetSpeedRateHelper
     bool forced;
 };
 
+namespace
+{
+    // A new unit can reuse the same GUID. Order sequences must outlive an individual unit.
+    std::atomic<uint64> speedOrderSequence{0};
+}
+
+bool Unit::IsSpeedChangePending(ForcedSpeedChange const& change) const
+{
+    SpeedOrderState const& order = m_speedOrders[change.moveType];
+    return change.sequence > order.lastResolved && change.sequence <= order.lastIssued;
+}
+
+bool Unit::ApplyAcknowledgedSpeedChange(ForcedSpeedChange const& change)
+{
+    if (!IsSpeedChangePending(change))
+        return false;
+
+    m_speedOrders[change.moveType].lastResolved = change.sequence;
+    ApplySpeedRate(change.moveType, change.rate);
+    return true;
+}
+
+void Unit::ApplySpeedRate(UnitMoveType mtype, float rate)
+{
+    m_speed_rate[mtype] = rate;
+    propagateSpeedChange();
+}
+
 void Unit::SetSpeedRate(UnitMoveType mtype, float rate, bool forced)
 {
     rate = std::max(rate, 0.01f);
 
-    // Update speed only on change
-    if (m_speed_rate[mtype] != rate)
+    // out of the world, the speed goes to the client with the unit and an order is never acked: apply it at once
+    Player* player = (IsInWorld() && IsClientControlled()) ? const_cast<Player*>(GetControllingPlayer()) : nullptr;
+    // a session without a client, such as a bot, acks no order: the speed is applied at once, the order only tells the session
+    bool const acked = player && player->GetSession()->HasClient();
+    // the client takes each ordered speed at the ack of its order, in order: a new speed is compared with the last one
+    // ordered for this unit, and while such an order waits for its ack, any change is ordered after it
+    SpeedOrderState& order = m_speedOrders[mtype];
+    bool orderPending = false;
+    float lastRate = m_speed_rate[mtype];
+    if (acked && order.lastIssued > order.lastResolved)
     {
-        m_speed_rate[mtype] = rate;
+        auto const& speedChanges = player->m_forcedSpeedChanges[mtype];
+        auto const itr = std::find_if(speedChanges.rbegin(), speedChanges.rend(), [sequence = order.lastIssued](ForcedSpeedChange const& change)
+        {
+            return change.sequence == sequence;
+        });
+        if (itr != speedChanges.rend())
+        {
+            orderPending = true;
+            lastRate = itr->rate;
+        }
+    }
+    else if (player && !acked)
+    {
+        // the orders sent before the client left are never acked: the requested speed replaces them
+        auto& speedChanges = player->m_forcedSpeedChanges[mtype];
+        speedChanges.erase(std::remove_if(speedChanges.begin(), speedChanges.end(), [guid = GetObjectGuid()](ForcedSpeedChange const& i) -> bool
+        {
+            return i.guid == guid;
+        }), speedChanges.end());
+    }
 
-        propagateSpeedChange();
+    // A recalculation without an order from the current controller replaces orders from a previous controller.
+    // The old session retains those records so a late acknowledgement can still answer its order.
+    if (!orderPending)
+        order.lastResolved = order.lastIssued;
 
+    // Update speed only on change
+    if (lastRate != rate)
+    {
         const SpeedOpcodePair& speedOpcodes = SetSpeed2Opc_table[mtype];
 
-        if (forced && IsClientControlled())
+        if (player && (forced || orderPending))
         {
-            Player* player = const_cast<Player*>(GetControllingPlayer());
             auto const counter = player->GetSession()->GetOrderCounter();
 
             // register forced speed changes for WorldSession::HandleForceSpeedChangeAck
             // and do it only for real sent packets and use run for run/mounted as client expected
-            ++player->m_forced_speed_changes[mtype];
+            if (acked)
+            {
+                ForcedSpeedChange speedChange; // speed is only applied once ack arrives
+                speedChange.guid = GetObjectGuid();
+                speedChange.counter = counter;
+                speedChange.moveType = mtype;
+                speedChange.rate = rate;
+                speedChange.sequence = speedOrderSequence.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (!orderPending)
+                    order.lastResolved = speedChange.sequence - 1;
+                order.lastIssued = speedChange.sequence;
+                player->m_forcedSpeedChanges[mtype].emplace_back(speedChange);
+            }
+            else
+                ApplySpeedRate(mtype, rate);
 
             WorldPacket data(speedOpcodes[0], 18);
             data << GetPackGUID();
             data << counter;
-            data << GetSpeed(mtype);
+            data << baseMoveSpeed[mtype] * rate; // custom computation because it is not applied yet
             player->GetSession()->SendPacket(data);
             player->GetSession()->GetAnticheat()->OrderSent(data.GetOpcode(), counter);
             player->GetSession()->IncrementOrderCounter();
         }
         else
         {
+            ApplySpeedRate(mtype, rate);
+
             WorldPacket data(speedOpcodes[1], 12);
             data << GetPackGUID();
             data << float(GetSpeed(mtype));

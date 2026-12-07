@@ -1062,7 +1062,10 @@ struct SelectAttackingTargetParams
     };
 };
 
+struct ForcedSpeedChange;
 struct SpellProcEventEntry;                                 // used only privately
+
+extern float baseMoveSpeed[MAX_MOVE_TYPE];
 
 enum SwingErrors
 {
@@ -2323,6 +2326,8 @@ class Unit : public WorldObject
         void SendPetDismiss(uint32 soundId) const;
         ///----------End of Pet responses methods----------
 
+        bool IsSpeedChangePending(ForcedSpeedChange const& change) const;
+        bool ApplyAcknowledgedSpeedChange(ForcedSpeedChange const& change);
         void propagateSpeedChange() { GetMotionMaster()->propagateSpeedChange(); }
 
         // reactive attacks
@@ -2544,7 +2549,14 @@ class Unit : public WorldObject
         bool m_canModifyStats;
         // std::list< spellEffectPair > AuraSpells[TOTAL_AURAS];  // TODO: use this if ok for mem
 
+        void ApplySpeedRate(UnitMoveType mtype, float rate);
         float m_speed_rate[MAX_MOVE_TYPE];
+        struct SpeedOrderState
+        {
+            uint64 lastIssued = 0;
+            uint64 lastResolved = 0;
+        };
+        SpeedOrderState m_speedOrders[MAX_MOVE_TYPE];
 
         CharmInfo* m_charmInfo;
 

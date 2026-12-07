@@ -608,9 +608,6 @@ Player::Player(WorldSession* session): Unit(), m_taxiTracker(*this), m_mover(thi
     m_resetTalentsTime = 0;
     m_itemUpdateQueueBlocked = false;
 
-    for (unsigned char& m_forced_speed_change : m_forced_speed_changes)
-        m_forced_speed_change = 0;
-
     m_stableSlots = 0;
 
     /////////////////// Instance System /////////////////////
@@ -5196,6 +5193,16 @@ inline int SkillGainChance(uint32 SkillValue, uint32 GrayLevel, uint32 GreenLeve
     return sWorld.getConfig(CONFIG_UINT32_SKILL_CHANCE_ORANGE) * 10;
 }
 
+// 100% up to the yellow level of the recipe, then down linearly to 0% at its grey level
+inline int CraftSkillGainChance(uint32 SkillValue, uint32 GrayLevel, uint32 YellowLevel)
+{
+    if (SkillValue >= GrayLevel)
+        return 0;
+    if (SkillValue <= YellowLevel)
+        return 1000;
+    return (GrayLevel - SkillValue) * 1000 / (GrayLevel - YellowLevel);
+}
+
 bool Player::UpdateCraftSkill(uint32 spellid)
 {
     DEBUG_LOG("UpdateCraftSkill spellid %d", spellid);
@@ -5211,9 +5218,8 @@ bool Player::UpdateCraftSkill(uint32 spellid)
 
             uint32 craft_skill_gain = sWorld.getConfig(CONFIG_UINT32_SKILL_GAIN_CRAFTING);
 
-            return UpdateSkillPro(skill->skillId, SkillGainChance(SkillValue,
+            return UpdateSkillPro(skill->skillId, CraftSkillGainChance(SkillValue,
                                   skill->max_value,
-                                  (skill->max_value + skill->min_value) / 2,
                                   skill->min_value),
                                   craft_skill_gain);
         }
@@ -18405,6 +18411,18 @@ void Player::ForgetClientObjects()
     m_pendingOutOfRange.clear();
     m_pendingItemCreations.clear();
     m_clientUpdate.Clear();
+
+    // the speed orders sent so far are never acked: each unit takes the speed of its last order, sent with its creation
+    for (auto& speedChanges : m_forcedSpeedChanges)
+    {
+        for (ForcedSpeedChange const& speedChange : speedChanges)
+        {
+            Unit* unit = speedChange.guid == GetObjectGuid() ? this : GetMap()->GetUnit(speedChange.guid);
+            if (unit)
+                unit->ApplyAcknowledgedSpeedChange(speedChange);
+        }
+        speedChanges.clear();
+    }
 }
 
 void Player::GetObjectsNotMetByCameraVisit(GuidVector& guids) const
