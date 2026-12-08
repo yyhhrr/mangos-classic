@@ -351,8 +351,7 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 
         // Construct Quarter
         case GO_CONS_PATH_EXIT_DOOR:
-            if (m_auiEncounter[TYPE_PATCHWERK] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            SetEncounterDoorState(gameObject, m_auiEncounter[TYPE_PATCHWERK] == DONE);
             break;
         case GO_CONS_GLUT_EXIT_DOOR:
         case GO_CONS_THAD_DOOR:
@@ -743,9 +742,12 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
             break;
         }
         case TYPE_PATCHWERK:
+            if (m_auiEncounter[type] == data || m_auiEncounter[type] == DONE)
+                return;
+
             m_auiEncounter[type] = data;
-            if (data == DONE)
-                DoUseDoorOrButton(GO_CONS_PATH_EXIT_DOOR);
+            if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
+                SetEncounterDoorState(exit, data == DONE);
             break;
         case TYPE_GROBBULUS:
             m_auiEncounter[type] = data;
@@ -904,6 +906,8 @@ void instance_naxxramas::Load(const char* chrIn)
         m_auiEncounter[TYPE_GOTHIK] = NOT_STARTED;
 
     UpdateHorsemenDoor();
+    if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
+        SetEncounterDoorState(exit, m_auiEncounter[TYPE_PATCHWERK] == DONE);
     OUT_LOAD_INST_DATA_COMPLETE;
 }
 

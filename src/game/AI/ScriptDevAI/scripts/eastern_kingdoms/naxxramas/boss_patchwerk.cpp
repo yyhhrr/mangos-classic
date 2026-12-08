@@ -26,6 +26,7 @@ EndScriptData
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
 #include "naxxramas.h"
+#include <array>
 
 enum
 {
@@ -42,65 +43,70 @@ enum
     SPELL_ENRAGE                = 28131,
     SPELL_BERSERK               = 26662,
     SPELL_SLIMEBOLT             = 32309,
-
-    SPELLSET_NORMAL             = 1602801,
-    SPELLSET_BERSERK            = 1602802,
 };
+
+static constexpr std::size_t HatefulStrikeThreatSlots = 4;
+static constexpr float HatefulStrikeThreat = 500.0f;
+static constexpr auto HatefulStrikeInterval = 1200ms;
+static constexpr auto SlimeBoltDelay = 30s;
+static constexpr auto SlimeBoltInterval = 5s;
 
 enum PatchwerkActions
 {
-    PATCHWERK_BERSERK_HP_CHECK,
+    PATCHWERK_ENRAGE,
     PATCHWERK_BERSERK,
-    PATCHWER_ACTIONS_MAX,
+    PATCHWERK_HATEFUL_STRIKE,
+    PATCHWERK_SLIME_BOLT,
+    PATCHWERK_ACTIONS_MAX,
 };
 
 struct boss_patchwerkAI : public BossAI
 {
-    boss_patchwerkAI(Creature* creature) : BossAI(creature, PATCHWER_ACTIONS_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_patchwerkAI(Creature* creature) : BossAI(creature, PATCHWERK_ACTIONS_MAX)
     {
         SetDataType(TYPE_PATCHWERK);
         AddOnKillText(SAY_SLAY);
         AddOnDeathText(SAY_DEATH);
         AddOnAggroText(SAY_AGGRO1, SAY_AGGRO2);
-        AddTimerlessCombatAction(PATCHWERK_BERSERK_HP_CHECK, true);         // Soft enrage at 5%
-        AddCombatAction(PATCHWERK_BERSERK, 7u * MINUTE * IN_MILLISECONDS);  // Basic berserk
+        AddTimerlessCombatAction(PATCHWERK_ENRAGE, true);
+        AddCombatAction(PATCHWERK_BERSERK, 7min);
+        AddCombatAction(PATCHWERK_HATEFUL_STRIKE, HatefulStrikeInterval);
+        AddCombatAction(PATCHWERK_SLIME_BOLT, true);
     }
-
-    ScriptedInstance* m_instance;
 
     void Reset() override
     {
         BossAI::Reset();
-        m_creature->SetSpellList(SPELLSET_NORMAL);
+        // These actions own the timers, including on worlds that still have the old spell list.
+        m_creature->SetSpellList(0);
     }
 
     void ExecuteAction(uint32 action) override
     {
         switch (action)
         {
-            case PATCHWERK_BERSERK_HP_CHECK:
-            {
-                if (m_creature->GetHealthPercent() < 5.0f)
+            case PATCHWERK_ENRAGE:
+                if (m_creature->GetHealthPercent() <= 5.0f && DoCastSpellIfCan(nullptr, SPELL_ENRAGE) == CAST_OK)
                 {
-                    if (DoCastSpellIfCan(nullptr, SPELL_ENRAGE) == CAST_OK)
-                    {
-                        DoBroadcastText(EMOTE_GENERIC_ENRAGED, m_creature);
-                        DisableCombatAction(action);
-                    }
+                    DoBroadcastText(EMOTE_GENERIC_ENRAGED, m_creature);
+                    DisableCombatAction(action);
                 }
                 break;
-            }
             case PATCHWERK_BERSERK:
-            {
                 if (DoCastSpellIfCan(nullptr, SPELL_BERSERK) == CAST_OK)
                 {
                     DoBroadcastText(EMOTE_GENERIC_BERSERK, m_creature);
                     DisableCombatAction(action);
-                    m_creature->SetSpellList(SPELLSET_BERSERK);
+                    ResetCombatAction(PATCHWERK_SLIME_BOLT, SlimeBoltDelay);
                 }
                 break;
-            }
-            default:
+            case PATCHWERK_HATEFUL_STRIKE:
+                if (DoCastSpellIfCan(nullptr, SPELL_HATEFULSTRIKE_PRIMER) == CAST_OK)
+                    ResetCombatAction(action, HatefulStrikeInterval);
+                break;
+            case PATCHWERK_SLIME_BOLT:
+                if (DoCastSpellIfCan(nullptr, SPELL_SLIMEBOLT) == CAST_OK)
+                    ResetCombatAction(action, SlimeBoltInterval);
                 break;
         }
     }
@@ -109,35 +115,70 @@ struct boss_patchwerkAI : public BossAI
 // 28307 - Hateful Strike Primer
 struct HatefulStrikePrimer : public SpellScript
 {
-    void OnInit(Spell* spell) const override
+    bool OnCheckTarget(Spell const* /*spell*/, Unit* /*target*/, SpellEffectIndex /*effIdx*/) const override
     {
-        spell->SetFilteringScheme(EFFECT_INDEX_0, true, SCHEME_HIGHEST_HP);
-    }
-
-    bool OnCheckTarget(const Spell* spell, Unit* target, SpellEffectIndex /*eff*/) const override
-    {
-        if (!spell->GetCaster()->CanReachWithMeleeAttack(target))
-            return false;
-
-        auto const& threatList = spell->GetCaster()->getThreatManager().getThreatList();
-        uint32 i = 0;
-        for (auto itr = threatList.begin(); itr != threatList.end() && i < 4; ++itr, ++i)
-            if ((*itr)->getTarget() == target)
-                return true;
+        // Resolve the dummy once per cast from the threat list.
         return false;
     }
 
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
+    void OnSuccessfulFinish(Spell* spell) const override
     {
-        if (effIdx == EFFECT_INDEX_0)
+        Unit* caster = spell->GetCaster();
+        SpellEntry const* strike = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_HATEFULSTRIKE);
+        if (!caster || !caster->CanHaveThreatList() || !strike)
+            return;
+
+        auto& threat = caster->getThreatManager();
+        auto const& references = threat.getThreatList();
+        std::vector<HostileReference const*> rankedPlayers;
+        rankedPlayers.reserve(references.size());
+        for (HostileReference const* ref : references)
+            if (Unit* player = ref->getTarget(); player && player->IsPlayer() && player->IsAlive() && caster->IsInMap(player))
+                rankedPlayers.push_back(ref);
+
+        // Take the top four players before checking range. A ranged player can occupy a slot.
+        std::stable_sort(rankedPlayers.begin(), rankedPlayers.end(),
+            [](HostileReference const* left, HostileReference const* right) { return left->getThreat() > right->getThreat(); });
+
+        auto isMeleeCandidate = [caster, strike](Unit* player)
         {
-            if (Unit* caster = spell->GetCaster())
-            {
-                // Target is filtered in Spell::FilterTargetMap
-                if (Unit* unitTarget = spell->GetUnitTarget())
-                    caster->CastSpell(unitTarget, SPELL_HATEFULSTRIKE, TRIGGERED_NONE);
-            }
+            return player && player->IsPlayer() && player->IsAlive() && caster->IsInMap(player) &&
+                caster->CanAttackSpell(player, strike) && caster->CanReachWithMeleeAttack(player) &&
+                caster->IsWithinLOSInMap(player, true);
+        };
+
+        Unit* target = nullptr;
+        std::array<Unit*, HatefulStrikeThreatSlots> threatRecipients{};
+        std::size_t const candidateCount = std::min(rankedPlayers.size(), HatefulStrikeThreatSlots);
+        SpellSchoolMask const school = GetSpellSchoolMask(strike);
+        for (std::size_t i = 0; i < candidateCount; ++i)
+        {
+            Unit* player = rankedPlayers[i]->getTarget();
+            if (!isMeleeCandidate(player))
+                continue;
+
+            threatRecipients[i] = player;
+            if (i != 0 && !player->IsImmuneToDamage(school) &&
+                (!target || player->GetHealth() > target->GetHealth()))
+                target = player;
         }
+
+        if (!target)
+        {
+            Unit* victim = caster->GetVictim();
+            if (!isMeleeCandidate(victim) || victim->IsImmuneToDamage(school))
+                return;
+
+            target = victim;
+        }
+
+        // Cast success is independent of the hit result, so dodge or parry still grants threat.
+        if (caster->CastSpell(target, SPELL_HATEFULSTRIKE, TRIGGERED_NONE) != SPELL_CAST_OK)
+            return;
+
+        for (Unit* player : threatRecipients)
+            if (player && player->IsAlive())
+                threat.addThreatDirectly(player, HatefulStrikeThreat, true);
     }
 };
 
