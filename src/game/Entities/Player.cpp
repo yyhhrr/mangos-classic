@@ -2820,12 +2820,23 @@ void Player::GiveLevel(uint32 level)
     PlayerClassLevelInfo classInfo;
     sObjectMgr.GetPlayerClassLevelInfo(plClass, level, &classInfo);
 
+    // health and mana gains: base value plus the bonus of the base stamina and intellect, without items and auras
+    const float oldHealth = GetCreateHealth() + Unit::GetHealthBonusFromStamina(GetCreateStat(STAT_STAMINA));
+    const float newHealth = classInfo.basehealth + Unit::GetHealthBonusFromStamina(info.stats[STAT_STAMINA]);
+    float oldMana = 0.0f;
+    float newMana = 0.0f;
+    if (classInfo.basemana)                                 // classes without mana get nothing from intellect
+    {
+        oldMana = GetCreateMana() + Unit::GetManaBonusFromIntellect(GetCreateStat(STAT_INTELLECT));
+        newMana = classInfo.basemana + Unit::GetManaBonusFromIntellect(info.stats[STAT_INTELLECT]);
+    }
+
     // send levelup info to client
     WorldPacket data(SMSG_LEVELUP_INFO, (4 + 4 + MAX_POWERS * 4 + MAX_STATS * 4));
     data << uint32(level);
-    data << uint32(int32(classInfo.basehealth) - int32(GetCreateHealth()));
+    data << uint32(int32(newHealth) - int32(oldHealth));
     // for(int i = 0; i < MAX_POWERS; ++i)                  // Powers loop (0-6)
-    data << uint32(int32(classInfo.basemana)   - int32(GetCreateMana()));
+    data << uint32(int32(newMana)   - int32(oldMana));
     data << uint32(0);
     data << uint32(0);
     data << uint32(0);
@@ -3555,7 +3566,7 @@ bool Player::IsNeedCastPassiveLikeSpellAtLearn(SpellEntry const* spellInfo) cons
     return need_cast && (!spellInfo->CasterAuraState || HasAuraState(AuraState(spellInfo->CasterAuraState)));
 }
 
-void Player::learnSpell(uint32 spell_id, bool dependent, bool talent)
+void Player::learnSpell(uint32 spell_id, bool dependent)
 {
     PlayerSpellMap::iterator itr = m_spells.find(spell_id);
 
@@ -3572,8 +3583,8 @@ void Player::learnSpell(uint32 spell_id, bool dependent, bool talent)
         GetSession()->SendPacket(data);
     }
 
-    // learn all disabled higher ranks (recursive) - skip for talent spells
-    if (disabled || talent)
+    // learn all disabled higher ranks (recursive), also for a talent spell, which is never disabled itself
+    if (disabled || GetTalentSpellPos(spell_id))
     {
         SpellChainMapNext const& nextMap = sSpellMgr.GetSpellChainNext();
         for (SpellChainMapNext::const_iterator i = nextMap.lower_bound(spell_id); i != nextMap.upper_bound(spell_id); ++i)
@@ -20416,7 +20427,7 @@ void Player::LearnTalent(uint32 talentId, uint32 talentRank)
         return;
 
     // learn! (other talent ranks will unlearned at learning)
-    learnSpell(spellid, false, true);
+    learnSpell(spellid, false);
     DETAIL_LOG("TalentID: %u Rank: %u Spell: %u\n", talentId, talentRank, spellid);
 }
 
