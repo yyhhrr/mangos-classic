@@ -134,10 +134,28 @@ void instance_naxxramas::JustDidDialogueStep(int32 entry)
     }
 }
 
+static void ClearThaddiusCharges(Player& player)
+{
+    player.RemoveAurasDueToSpell(SPELL_THADDIUS_POSITIVE_CHARGE);
+    player.RemoveAurasDueToSpell(SPELL_THADDIUS_NEGATIVE_CHARGE);
+    player.RemoveAurasDueToSpell(SPELL_THADDIUS_POSITIVE_CHARGE_BUFF);
+    player.RemoveAurasDueToSpell(SPELL_THADDIUS_NEGATIVE_CHARGE_BUFF);
+}
+
 void instance_naxxramas::OnPlayerEnter(Player* player)
 {
     // A persisted injection can outlive the attempt during a disconnect or restart.
     player->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
+
+    if (GetData(TYPE_THADDIUS) != DONE && GetData(TYPE_THADDIUS) != IN_PROGRESS)
+        ClearThaddiusCharges(*player);
+    else
+    {
+        if (!player->HasAura(SPELL_THADDIUS_POSITIVE_CHARGE))
+            player->RemoveAurasDueToSpell(SPELL_THADDIUS_POSITIVE_CHARGE_BUFF);
+        if (!player->HasAura(SPELL_THADDIUS_NEGATIVE_CHARGE))
+            player->RemoveAurasDueToSpell(SPELL_THADDIUS_NEGATIVE_CHARGE_BUFF);
+    }
 
     // Function only used to summon Sapphiron in case of server reload
     if (GetData(TYPE_SAPPHIRON) != SPECIAL)
@@ -218,7 +236,7 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
                 m_razuviousUnderstudies.insert(creature->GetObjectGuid());
             break;
         case NPC_SUB_BOSS_TRIGGER:  m_gothikTriggerList.insert(creature->GetObjectGuid()); break;
-        case NPC_TESLA_COIL:        m_thaddiusTeslaCoilList.push_back(creature->GetObjectGuid()); break;
+        case NPC_TESLA_COIL:        m_thaddiusTeslaCoils.insert(creature->GetObjectGuid()); break;
         case NPC_UNREL_TRAINEE:
         case NPC_UNREL_DEATH_KNIGHT:
         case NPC_UNREL_RIDER:
@@ -307,6 +325,39 @@ void instance_naxxramas::UpdateGluthDoors()
         SetThaddiusEntranceState(entrance, GetData(TYPE_GLUTH), GetData(TYPE_THADDIUS));
 }
 
+Creature* instance_naxxramas::GetThaddiusCoil(uint32 addEntry) const
+{
+    Creature* add = GetSingleCreatureFromStorage(addEntry, true);
+    if (!add)
+        return nullptr;
+
+    // The coils stand near their own add's spawn point even when the add is dragged away.
+    constexpr float maxDistanceSquared = 60.0f * 60.0f;
+    float nearestDistance = maxDistanceSquared;
+    Creature* nearestCoil = nullptr;
+    for (ObjectGuid guid : m_thaddiusTeslaCoils)
+    {
+        if (Creature* coil = instance->GetCreature(guid); coil && coil->IsAlive())
+        {
+            float const distance = add->GetRespawnPosition().GetDistance2d(coil->GetRespawnPosition());
+            if (distance < nearestDistance)
+            {
+                nearestDistance = distance;
+                nearestCoil = coil;
+            }
+        }
+    }
+    return nearestCoil;
+}
+
+void instance_naxxramas::SetThaddiusCoilsOverloaded(bool overloaded)
+{
+    m_thaddiusCoilsOverloaded = overloaded;
+    for (uint32 entry : {GO_CONS_NOX_TESLA_FEUGEN, GO_CONS_NOX_TESLA_STALAGG})
+        if (GameObject* coil = GetSingleGameObjectFromStorage(entry, true))
+            coil->SetGoState(overloaded ? GO_STATE_READY : GO_STATE_ACTIVE);
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
@@ -374,8 +425,7 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             break;
         case GO_CONS_NOX_TESLA_FEUGEN:
         case GO_CONS_NOX_TESLA_STALAGG:
-            if (m_auiEncounter[TYPE_THADDIUS] == DONE)
-                gameObject->SetGoState(GO_STATE_READY);
+            gameObject->SetGoState(m_thaddiusCoilsOverloaded || GetData(TYPE_THADDIUS) == DONE ? GO_STATE_READY : GO_STATE_ACTIVE);
             break;
 
         // Frostwyrm Lair
@@ -632,6 +682,29 @@ void instance_naxxramas::CleanUpGrobbulus()
             static_cast<TemporarySpawn*>(summon)->UnSummon();
 }
 
+void instance_naxxramas::ResetThaddiusEncounter()
+{
+    for (auto const& reference : instance->GetPlayers())
+        if (Player* player = reference.getSource())
+            ClearThaddiusCharges(*player);
+
+    for (uint32 entry : {NPC_STALAGG, NPC_FEUGEN})
+        if (Creature* add = GetSingleCreatureFromStorage(entry, true))
+        {
+            add->SetRespawnDelay(30s, true);
+            add->ForcedDespawn();
+        }
+
+    for (ObjectGuid guid : m_thaddiusTeslaCoils)
+        if (Creature* coil = instance->GetCreature(guid))
+        {
+            coil->SetRespawnDelay(30s, true);
+            coil->ForcedDespawn();
+        }
+
+    SetThaddiusCoilsOverloaded(false);
+}
+
 void instance_naxxramas::SetData(uint32 type, uint32 data)
 {
     switch (type)
@@ -802,43 +875,16 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
             UpdateGluthDoors();
             break;
         case TYPE_THADDIUS:
-            // Only process real changes here
-            if (m_auiEncounter[type] == data)
+            if (m_auiEncounter[type] == data || m_auiEncounter[type] == DONE)
                 return;
 
             m_auiEncounter[type] = data;
             if (data == FAIL)
-            {
-                // Reset stage for phase 1
-                // Respawn: Stalagg, Feugen, their respective Tesla Coil NPCs and Tesla GOs
-                if (Creature* stalagg = GetSingleCreatureFromStorage(NPC_STALAGG))
-                {
-                    stalagg->SetRespawnDelay(30s, true);
-                    stalagg->ForcedDespawn();
-                }
-
-                if (Creature* feugen = GetSingleCreatureFromStorage(NPC_FEUGEN))
-                {
-                    feugen->SetRespawnDelay(30s, true);
-                    feugen->ForcedDespawn();
-                }
-
-                for (auto& teslaGuid : m_thaddiusTeslaCoilList)
-                {
-                    if (Creature* teslaCoil = instance->GetCreature(teslaGuid))
-                    {
-                        teslaCoil->SetRespawnDelay(30s, true);
-                        teslaCoil->ForcedDespawn();
-                    }
-                }
-                if (GameObject* stalaggTesla = GetSingleGameObjectFromStorage(GO_CONS_NOX_TESLA_STALAGG))
-                    stalaggTesla->SetGoState(GO_STATE_ACTIVE);
-                if (GameObject* feugenTesla = GetSingleGameObjectFromStorage(GO_CONS_NOX_TESLA_FEUGEN))
-                    feugenTesla->SetGoState(GO_STATE_ACTIVE);
-            }
+                ResetThaddiusEncounter();
             UpdateGluthDoors();
             if (data == DONE)
             {
+                SetThaddiusCoilsOverloaded(true);
                 DoUseDoorOrButton(GO_CONS_EYE_RAMP);
                 DoUseDoorOrButton(GO_CONS_EYE_BOSS);
                 DoRespawnGameObject(GO_CONS_PORTAL, 30 * MINUTE);
@@ -947,6 +993,7 @@ void instance_naxxramas::Load(const char* chrIn)
 
     UpdateHorsemenDoor();
     UpdateGluthDoors();
+    SetThaddiusCoilsOverloaded(GetData(TYPE_THADDIUS) == DONE);
     if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
         SetEncounterDoorState(exit, m_auiEncounter[TYPE_PATCHWERK] == DONE);
     OUT_LOAD_INST_DATA_COMPLETE;

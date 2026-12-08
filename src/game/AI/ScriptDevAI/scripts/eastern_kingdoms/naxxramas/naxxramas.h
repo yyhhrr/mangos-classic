@@ -209,6 +209,10 @@ enum
 
     SPELL_DARK_CHANNELING       = 21157,
     SPELL_MUTATING_INJECTION    = 28169,
+    SPELL_THADDIUS_POSITIVE_CHARGE      = 28059,
+    SPELL_THADDIUS_NEGATIVE_CHARGE      = 28084,
+    SPELL_THADDIUS_POSITIVE_CHARGE_BUFF = 29659,
+    SPELL_THADDIUS_NEGATIVE_CHARGE_BUFF = 29660,
     SPELL_CHANNEL_VISUAL        = 29423,                    // Periodically trigger 29422
     SPELL_CLEAR_ALL_SHACKLES    = 29910,                    // Cast by Kel'Thuzad if more than three Guardians of Icecrown are controlled
 
@@ -310,6 +314,8 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void StopGothikWaves();
         bool CanContinueGothikSoul(uint64 attempt) const;
         void HandleGrobbulusSummon(Creature& summon);
+        Creature* GetThaddiusCoil(uint32 addEntry) const;
+        void SetThaddiusCoilsOverloaded(bool overloaded);
 
         // Kel'Thuzad
         void DoTaunt();
@@ -322,7 +328,8 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         uint32 m_auiEncounter[MAX_ENCOUNTER];
         std::string m_strInstData;
 
-        GuidList m_thaddiusTeslaCoilList;
+        GuidSet m_thaddiusTeslaCoils;
+        bool m_thaddiusCoilsOverloaded = false;
         GuidSet m_gothikTriggerList;
         GuidList m_faerlinaFollowersList;
         GuidSet m_faerlinaWorshippers;
@@ -347,6 +354,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
     private:
         void UpdateHorsemenDoor();
         void UpdateGluthDoors();
+        void ResetThaddiusEncounter();
         void HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell);
         void ResetHorsemen();
         void DespawnHorsemenSummons();
