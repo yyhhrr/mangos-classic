@@ -14,641 +14,777 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
-/* ScriptData
-SDName: Boss_KelThuzad
-SD%Complete: 99
-SDComment: Phase 1 summoning timers and/or aura stacking are to be improved once Classic sniffs are available
-SDCategory: Naxxramas
-EndScriptData
-
-*/
-
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
 #include "naxxramas.h"
 
+namespace
+{
 enum
 {
-    SAY_SUMMON_MINIONS                  = 12999,         // start of phase 1
+    SAY_SUMMON_MINIONS = 12999,
+    SAY_AGGRO1 = 12995,
+    SAY_AGGRO3 = 12997,
+    SAY_SLAY1 = 13021,
+    SAY_SLAY2 = 13022,
+    SAY_DEATH = 13019,
+    SAY_CHAIN1 = 13017,
+    SAY_CHAIN2 = 13018,
+    SAY_FROST_BLAST = 13020,
+    SAY_REQUEST_AID = 12998,
+    SAY_ANSWER_REQUEST = 12994,
 
-    SAY_AGGRO1                          = 12995,
-    SAY_AGGRO2                          = 12996,
-    SAY_AGGRO3                          = 12997,
-
-    SAY_SLAY1                           = 13021,
-    SAY_SLAY2                           = 13022,
-
-    SAY_DEATH                           = 13019,
-
-    SAY_CHAIN1                          = 13017,
-    SAY_CHAIN2                          = 13018,
-    SAY_FROST_BLAST                     = 13020,
-
-    SAY_SPECIAL1_MANA_DET               = 13492,
-
-    SAY_REQUEST_AID                     = 12998,         // Start of phase 3
-    SAY_ANSWER_REQUEST                  = 12994,         // Lich King answer
-
-    // Phase 1 spells
-    SPELL_SUMMON_TYPE_A                 = 28421,            // Summon 1 Soldier of the Frozen Waste
-    SPELL_SUMMON_TYPE_B                 = 28422,            // Summon 1 Unstoppable Abomination
-    SPELL_SUMMON_TYPE_C                 = 28423,            // Summon 1 Soul Weaver
-
-    SPELL_CHANNEL_VISUAL_EFFECT         = 29422,            // Handle the application of summoning auras
-
-    // Call forth one of the add to the center of the room
-    // Soldier of the Frozen Waste (triggers 28415)
-    SPELL_SUMMON_PERIODIC_A_1           = 29410,            // Every 5 secs
-    SPELL_SUMMON_PERIODIC_A_2           = 29391,            // Every 4 secs
-    SPELL_SUMMON_PERIODIC_A_3           = 28425,            // Every 3 secs
-    SPELL_SUMMON_PERIODIC_A_4           = 29392,            // Every 2 secs
-    SPELL_SUMMON_PERIODIC_A_5           = 29409,            // Every 1 secs
-    // Unstoppable Abomination (triggers 28416)
-    SPELL_SUMMON_PERIODIC_B_1           = 28426,            // Every 30 secs
-    SPELL_SUMMON_PERIODIC_B_2           = 29393,            // Every 25 secs
-    SPELL_SUMMON_PERIODIC_B_3           = 29394,            // Every 20 secs
-    SPELL_SUMMON_PERIODIC_B_4           = 29398,            // Every 15 secs
-    SPELL_SUMMON_PERIODIC_B_5           = 29411,            // Every 10 secs
-    // Soul Weaver (triggers 28417)
-    SPELL_SUMMON_PERIODIC_C_1           = 29399,            // Every 40 secs
-    SPELL_SUMMON_PERIODIC_C_2           = 29400,            // Every 35 secs
-    SPELL_SUMMON_PERIODIC_C_3           = 28427,            // Every 30 secs
-    SPELL_SUMMON_PERIODIC_C_4           = 29401,            // Every 20 secs
-    SPELL_SUMMON_PERIODIC_C_5           = 29412,            // Every 15 secs
-
-    MAX_SUMMON_TICKS                    = 5 * MINUTE + 10,  // Adds despawn after 5 min 10 secs
-    MAX_CHANNEL_TICKS                   = 5 * MINUTE + 25,  // Start phase 2 after 5 min 25 secs
-
-    NPC_WORLD_TRIGGER                   = 15384,            // Handle the summoning of the NPCs in each alcove
-
-    // Phase 2 spells
-    SPELL_FROST_BOLT                    = 28478,
-    SPELL_FROST_BOLT_NOVA               = 28479,
-
-    SPELL_CHAINS_OF_KELTHUZAD           = 28408,
-    SPELL_CHAINS_OF_KELTHUZAD_SCALE     = 28409,
-    SPELL_CHAINS_OF_KELTHUZAD_TARGET    = 28410,
-
-    SPELL_MANA_DETONATION               = 27819,
-    SPELL_SHADOW_FISSURE                = 27810,
-    SPELL_FROST_BLAST                   = 27808,            // Frost Blast: stun spell
-    SPELL_FROST_BLAST_DAMAGE            = 29879,            // Frost Blast: damage spell
-
-    SPELL_SUMMON_TYPE_D                 = 28454,            // Summon 1 Guardian of Icecrown
-    SPELL_SUMMON_PERIODIC_D             = 28453,            // One Guardian of Icecrown summoned every 10 secs
-    SPELL_GUARDIAN_INIT                 = 29898,            // Cast at start of phase 3 by Kel'Thuzad (start of phase 2 in sniffs but this way we avoid running a timer needlessly)
-
-    MAX_CONTROLLED_TARGETS              = 4,                // 5 targets are mind controlled by Chains of Kel'Thuzad but the main tank is always the fifth one
+    NPC_ALCOVE_TRIGGER = 15384,
+    NPC_SHADOW_FISSURE = 16129,
+    NPC_GUARDIAN_TRIGGER = 17286,
+    SPELL_VOID_BLAST = 27812,
+    SPELL_MANA_EXPLOSION = 27820,
+    SPELL_FROSTBOLT = 28478,
+    SPELL_BLOOD_TAP = 28470,
+    SPELL_FROST_BLAST_DAMAGE = 29879,
+    POINT_MARCH_TO_CENTER = 1,
 };
 
-static const uint32 phaseOneAdds[] = {NPC_SOLDIER_FROZEN, NPC_UNSTOPPABLE_ABOM, NPC_SOUL_WEAVER};
+constexpr float RoomX = 3716.38f;
+constexpr float RoomY = -5106.78f;
+constexpr float RoomZ = 141.29f;
+constexpr uint32 StopWavesAt = 310000;
+constexpr uint32 ActivateAt = 325000;
+constexpr uint32 GuardianLimit = 5;
+constexpr uint32 ShackleSpells[] = {9484, 9485, 10955};
 
-// List which spell must be used at which point in phase 1 to summon a given NPC type
-static const std::vector<std::vector<uint32>> soulWeaverSpellsTimers {
-        {1,   SPELL_SUMMON_PERIODIC_C_1},   // 1 for 40 sec
-        {42,  SPELL_SUMMON_PERIODIC_C_4},   // 1 for 20 sec
-        {63,  SPELL_SUMMON_PERIODIC_C_3},   // 3 for 90 sec
-        {154, SPELL_SUMMON_PERIODIC_C_5},   // 9 for 135 sec
-        {290, 0}                            // Total: 14 Soul Weavers
-};
-
-static const std::vector<std::vector<uint32>> unstoppableAbominationSpellsTimers {
-        {15,  SPELL_SUMMON_PERIODIC_B_1},   // 2 for 60 sec
-        {76,  SPELL_SUMMON_PERIODIC_B_2},   // 2 for 50 sec
-        {127, SPELL_SUMMON_PERIODIC_B_3},   // 5 for 100 sec
-        {228, SPELL_SUMMON_PERIODIC_B_4},   // 3 for 45 sec
-        {259, SPELL_SUMMON_PERIODIC_B_5},   // 2 for 20 sec
-        {291, 0}                            // Total: 14 Unstoppable Abominations
-};
-
-static const std::vector<std::vector<uint32>> soldierFrozenWasteSpellsTimers {
-        {7,   SPELL_SUMMON_PERIODIC_A_1},   // 13 for 65 secs
-        {73,  SPELL_SUMMON_PERIODIC_A_2},   // 15 for 60 secs
-        {134, SPELL_SUMMON_PERIODIC_A_3},   // 18 for 54 secs
-        {189, SPELL_SUMMON_PERIODIC_A_4},   // 27 for 54 secs
-        {244, SPELL_SUMMON_PERIODIC_A_5},   // 47 for 47 secs
-        {292, 0}                            // Total: 120 Soldiers of the Frozen Wastes
-};
-
-// List all spells used to summon a given NPC type during phase 1
-static const std::map<uint32, std::vector<uint32>> summoningSpells {
-        {NPC_SOUL_WEAVER,      {SPELL_SUMMON_PERIODIC_C_1, SPELL_SUMMON_PERIODIC_C_2, SPELL_SUMMON_PERIODIC_C_3, SPELL_SUMMON_PERIODIC_C_4, SPELL_SUMMON_PERIODIC_C_5}},
-        {NPC_UNSTOPPABLE_ABOM, {SPELL_SUMMON_PERIODIC_B_1, SPELL_SUMMON_PERIODIC_B_2, SPELL_SUMMON_PERIODIC_B_3, SPELL_SUMMON_PERIODIC_B_4, SPELL_SUMMON_PERIODIC_B_5}},
-        {NPC_SOLDIER_FROZEN,   {SPELL_SUMMON_PERIODIC_A_1, SPELL_SUMMON_PERIODIC_A_2, SPELL_SUMMON_PERIODIC_A_3, SPELL_SUMMON_PERIODIC_A_4, SPELL_SUMMON_PERIODIC_A_5}}
-};
-
-enum Phase
+enum class KelThuzadPhase
 {
-    PHASE_NORMAL,
-    PHASE_GUARDIANS,
+    Idle,
+    Waves,
+    Transition,
+    Combat,
+    Guardians,
 };
 
-enum KelThuzadActions
+struct WaveBand
 {
-    KELTHUZAD_PHASE_GUARDIANS,
-    KELTHUZAD_ACTIONS_MAX,
-    KELTHUZAD_LICH_KING_ANSWER,
-    KELTHUZAD_STOP_GUARDIAN_SPAWNS,
+    uint32 firstAt;
+    uint32 interval;
+    uint32 count;
 };
+
+struct Reinforcement
+{
+    uint32 entry;
+    uint32 openingAt;
+    uint32 openingCount;
+    std::array<WaveBand, 5> bands;
+};
+
+// Times are relative to the pull. The opening packs are independent of the 120/14/14 reinforcements.
+constexpr Reinforcement Reinforcements[] =
+{
+    {NPC_SOLDIER_FROZEN, 4000, 9, {{{12000, 5000, 13}, {77000, 4000, 15}, {137000, 3000, 18}, {191000, 2000, 27}, {245000, 1000, 47}}}},
+    {NPC_UNSTOPPABLE_ABOM, 9000, 3, {{{45000, 30000, 2}, {101000, 25000, 2}, {147000, 20000, 5}, {243000, 15000, 3}, {284000, 10000, 2}}}},
+    {NPC_SOUL_WEAVER, 12000, 1, {{{41000, 40000, 1}, {62000, 20000, 1}, {93000, 30000, 3}, {169000, 15000, 9}, {0, 0, 0}}}},
+};
+
+struct WaveProgress
+{
+    uint32 band = 0;
+    uint32 sentInBand = 0;
+    bool openingSpawned = false;
+};
+
+bool IsInKelThuzadRoom(WorldObject const& unit)
+{
+    return unit.GetPositionX() >= 3644.f && unit.GetPositionX() <= 3800.f &&
+        unit.GetPositionY() >= -5190.f && unit.GetPositionY() <= -5015.f &&
+        unit.GetPositionZ() >= 130.f && unit.GetPositionZ() <= 167.f &&
+        unit.IsWithinDist2d(RoomX, RoomY, 96.f);
+}
+
+bool IsRoomPlayer(Unit const& unit)
+{
+    return unit.IsPlayer() && unit.IsAlive() && !static_cast<Player const&>(unit).IsGameMaster() && IsInKelThuzadRoom(unit);
+}
+
+std::vector<Player*> GetRoomPlayers(Map& map)
+{
+    std::vector<Player*> players;
+    for (auto const& reference : map.GetPlayers())
+        if (Player* player = reference.getSource(); player && IsRoomPlayer(*player))
+            players.push_back(player);
+    return players;
+}
+
+std::vector<Creature*> GetPortals(Map& map, char const* group, uint32 entry)
+{
+    std::vector<Creature*> portals;
+    if (auto const* creatures = map.GetCreatures(group))
+        for (Creature* creature : *creatures)
+            if (creature && creature->IsInWorld() && creature->IsAlive() && creature->GetEntry() == entry)
+                portals.push_back(creature);
+    return portals;
+}
+
+bool IsShackled(Creature const& guardian)
+{
+    return std::any_of(std::begin(ShackleSpells), std::end(ShackleSpells),
+        [&guardian](uint32 spell) { return guardian.HasAura(spell); });
+}
+
+void RemoveEncounterSummon(Creature& creature)
+{
+    if (creature.IsTemporarySummon())
+        static_cast<TemporarySpawn&>(creature).UnSummon();
+    else
+        creature.ForcedDespawn();
+}
+} // namespace
 
 struct boss_kelthuzadAI : public BossAI
 {
-    boss_kelthuzadAI(Creature* creature) : BossAI(creature, KELTHUZAD_ACTIONS_MAX), m_instance(dynamic_cast<instance_naxxramas*>(creature->GetInstanceData()))
+    explicit boss_kelthuzadAI(Creature* creature) : BossAI(creature, 0),
+        m_instance(dynamic_cast<instance_naxxramas*>(creature->GetInstanceData()))
     {
         SetDataType(TYPE_KELTHUZAD);
         AddOnKillText(SAY_SLAY1, SAY_SLAY2);
         AddOnDeathText(SAY_DEATH);
-        AddOnAggroText(SAY_AGGRO1, SAY_AGGRO2, SAY_AGGRO3);
-        AddCustomAction(KELTHUZAD_LICH_KING_ANSWER, true, [&]() { HandleLichKingAnswer(); });
-        AddTimerlessCombatAction(KELTHUZAD_PHASE_GUARDIANS, false);
-        AddCustomAction(KELTHUZAD_STOP_GUARDIAN_SPAWNS, true, [&]() { StopSpawningGuardians(); });
     }
-
-    instance_naxxramas* m_instance;
-
-    uint8 m_phase;
-    uint32 m_summonTicks;
-
-    std::map<ObjectGuid, GuidVector> m_introMobsList;
 
     void Reset() override
     {
+        StopEncounter();
         BossAI::Reset();
-        m_summonTicks = 0;
-
-        m_phase                = PHASE_NORMAL;
-
+        m_creature->SetSpellList(0);
         m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_UNINTERACTIBLE);
+        SetReactState(REACT_PASSIVE);
         SetMeleeEnabled(false);
+        SetCombatMovement(false);
+    }
+
+    void ReceiveAIEvent(AIEventType type, Unit* /*sender*/, Unit* invoker, uint32 /*misc*/) override
+    {
+        if (type != AI_EVENT_CUSTOM_A || !m_instance || m_phase != KelThuzadPhase::Idle || IsReturningHome() ||
+            !m_creature->IsAlive() || !invoker || !IsRoomPlayer(*invoker) || m_instance->GetData(TYPE_SAPPHIRON) != DONE ||
+            (m_instance->GetData(TYPE_KELTHUZAD) != NOT_STARTED && m_instance->GetData(TYPE_KELTHUZAD) != FAIL))
+            return;
+
+        m_phase = KelThuzadPhase::Waves;
+        m_instance->SetData(TYPE_KELTHUZAD, IN_PROGRESS);
+        DoBroadcastText(SAY_SUMMON_MINIONS, m_creature);
+        DoCastSpellIfCan(nullptr, SPELL_CHANNEL_VISUAL);
+    }
+
+    void Aggro(Unit* who) override
+    {
+        if (CanUseAbilities())
+            BossAI::Aggro(who);
     }
 
     void EnterEvadeMode() override
     {
-        DespawnIntroCreatures();
-
-        m_creature->InterruptNonMeleeSpells(false);
-
-        if (m_creature->HasAura(SPELL_CHANNEL_VISUAL))
-        {
-            m_creature->RemoveAurasDueToSpell(SPELL_CHANNEL_VISUAL);
-            m_creature->RemoveAurasDueToSpell(SPELL_CHANNEL_VISUAL_EFFECT);
-        }
-
+        StopEncounter();
         BossAI::EnterEvadeMode();
     }
 
-    void SpellHit(Unit* /*caster*/, const SpellEntry* spellInfo) override
+    void JustDied(Unit* killer) override
     {
-        // Phase 1 start
-        if (spellInfo->Id == SPELL_CHANNEL_VISUAL)
+        StopEncounter(true);
+        BossAI::JustDied(killer);
+    }
+
+    bool CanUseAbilities() const
+    {
+        return m_instance && m_instance->GetData(TYPE_KELTHUZAD) == IN_PROGRESS && m_creature->IsAlive() &&
+            (m_phase == KelThuzadPhase::Combat || m_phase == KelThuzadPhase::Guardians);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (m_phase == KelThuzadPhase::Idle)
         {
-            DoBroadcastText(SAY_SUMMON_MINIONS, m_creature);
+            BossAI::UpdateAI(diff);
+            return;
         }
-        // Phase 1 periodic update every 1 second (everything in phase 1 is handled here rather than in UpdateAI())
-        else if (spellInfo->Id == SPELL_CHANNEL_VISUAL_EFFECT)
+
+        if (m_roomCheck <= diff)
         {
-            ++m_summonTicks;
-            switch (m_summonTicks)
+            m_roomCheck = 1000;
+            if (GetRoomPlayers(*m_creature->GetMap()).empty() || !IsInKelThuzadRoom(*m_creature))
             {
-                case 4:
-                    SummonIntroCreatures(NPC_SOLDIER_FROZEN, 9);
-                    break;
-                case 9:
-                    SummonIntroCreatures(NPC_UNSTOPPABLE_ABOM, 3);
-                    break;
-                case 12:
-                    SummonIntroCreatures(NPC_SOUL_WEAVER, 1);
-                    break;
-                case MAX_SUMMON_TICKS:
-                    DespawnIntroCreatures();    // Will leave those that for some reason are in combat
-                    switch (urand(0, 2))
-                    {
-                        case 0: DoBroadcastText(SAY_AGGRO1, m_creature); break;
-                        case 1: DoBroadcastText(SAY_AGGRO2, m_creature); break;
-                        case 2: DoBroadcastText(SAY_AGGRO3, m_creature); break;
-                    }
-                    break;
-                case MAX_CHANNEL_TICKS:
-                    StartPhase2();
-                    break;
-                default:
-                    UpdateSummoning();
-                    // Kel'Thuzad does not enter combat until phase 2, so we check every second if there are still players alive and force him to evade otherwise
-                    if (!m_instance->GetPlayerInMap(true, false))
-                        EnterEvadeMode();
-                    break;
-            }
-        }
-    }
-
-    // Remove all periodic auras on Kel'Thuzad used to summon a given NPC type
-    void StopAllSummoningForNPC(uint32 entry)
-    {
-        auto iter = summoningSpells.begin();
-        while (iter != summoningSpells.end())
-        {
-            if (iter->first == entry)
-                for (auto aura : iter->second)
-                    m_creature->RemoveAurasDueToSpell(aura);
-            ++iter;
-        }
-    }
-
-    // Called every tick (1 second) to check if the periodic summoning auras on Kel'Thuzad need to be updated or removed
-    void UpdateSummoning()
-    {
-        for (auto add : phaseOneAdds)
-        {
-            uint32 summoningAura = 0;
-            std::vector<std::vector<uint32>> spellTimers;
-            switch (add)
-            {
-                case NPC_SOUL_WEAVER:
-                    spellTimers = soulWeaverSpellsTimers;
-                    break;
-                case NPC_UNSTOPPABLE_ABOM:
-                    spellTimers = unstoppableAbominationSpellsTimers;
-                    break;
-                case NPC_SOLDIER_FROZEN:
-                    spellTimers = soldierFrozenWasteSpellsTimers;
-                    break;
-                default:
-                    return;
-            }
-
-            // Iterate the summoning auras timeline for the current add as long as the tick is in range
-            // then exit with the last valid summoning aura
-            for (const auto& spellTimer : spellTimers)
-            {
-                if (spellTimer[0] <= m_summonTicks)
-                    summoningAura = spellTimer[1];
-                else
-                    break;
-            }
-
-            if (summoningAura == 0) // beginning
-                continue;
-
-            // Do not update aura for current add type if summoning aura is already present
-            if (m_creature->HasAura(summoningAura))
-                continue;
-
-            // Clear all summoning auras for current add before applying the new one (especially needed in case new one is NULL)
-            StopAllSummoningForNPC(add);
-            DoCastSpellIfCan(m_creature, summoningAura, CAST_TRIGGERED);
-        }
-    }
-
-    void DespawnIntroCreatures()
-    {
-        if (m_instance)
-        {
-            for (auto itr : m_introMobsList)
-            {
-                for (auto guid : itr.second)
-                {
-                    if (Creature* creature = m_instance->instance->GetCreature(guid))
-                    {
-                        if (creature->IsAlive() && !creature->IsInCombat())
-                            creature->ForcedDespawn();
-                    }
-                }
-            }
-        }
-
-        m_introMobsList.clear();
-    }
-
-    // Summon three type of adds in each of the surrounding alcoves
-    bool SummonIntroCreatures(uint32 entry, uint8 count)
-    {
-        if (!m_instance)
-            return false;
-
-        float newX, newY, newZ;
-
-        std::vector<Creature*> const* summoningTriggers = m_creature->GetMap()->GetCreatures("KEL_THUZAD_WORLD_TRIGGERS_ADDS");
-
-        // Spawn all the adds for phase 1 from each of the trigger NPCs
-        for (auto& trigger : *summoningTriggers)
-        {
-            // "How many NPCs per type" is stored in a vector: {npc_entry:number_of_npcs}
-            for (uint8 i = 0; i < count; ++i)
-            {
-                m_creature->GetRandomPoint(trigger->GetPositionX(), trigger->GetPositionY(), trigger->GetPositionZ(), 12.0f, newX, newY, newZ);
-                if (Creature* summoned = m_creature->SummonCreature(entry, newX, newY, newZ, 0.0f, TEMPSPAWN_CORPSE_DESPAWN, 5 * MINUTE * IN_MILLISECONDS))
-                {
-                    if (summoned->AI())
-                        summoned->AI()->SetReactState(REACT_PASSIVE);   // Intro mobs only attack if engaged or hostile target in range
-                }
-            }
-        }
-        return true;
-    }
-
-    // Every time an add dies, randomly summon the same type on one of the seven corners
-    void SummonedCreatureJustDied(Creature* summoned) override
-    {
-        switch (summoned->GetEntry())
-        {
-            case NPC_SOLDIER_FROZEN:
-            case NPC_SOUL_WEAVER:
-            case NPC_UNSTOPPABLE_ABOM:
-                m_introMobsList.erase(summoned->GetObjectGuid());
-                break;
-            default:
-                break;
-        }
-    }
-
-    void StartPhase2()
-    {
-        m_phase = PHASE_NORMAL;
-
-        m_creature->InterruptNonMeleeSpells(false);
-        m_creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_UNINTERACTIBLE);
-        m_creature->SetInCombatWithZone();
-        SetCombatMovement(true);
-        m_creature->GetMotionMaster()->MoveChase(m_creature->GetVictim());
-
-        AddInitialCooldowns();
-    }
-
-    void StopSpawningGuardians()
-    {
-        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_PERIODIC_D);
-    }
-
-    void JustSummoned(Creature* summoned) override
-    {
-        switch (summoned->GetEntry())
-        {
-            case NPC_GUARDIAN:
-            {
-                summoned->SetInCombatWithZone();
-                break;
-            }
-            case NPC_SOLDIER_FROZEN:
-            case NPC_UNSTOPPABLE_ABOM:
-            case NPC_SOUL_WEAVER:
-                m_introMobsList[summoned->GetSpawnerGuid()].push_back(summoned->GetObjectGuid());
-                summoned->SetCanCallForAssistance(false);
-                summoned->GetMotionMaster()->MoveRandomAroundPoint(summoned->GetPositionX(), summoned->GetPositionY(), summoned->GetPositionZ(), 3.f);
-                break;
-        }
-    }
-
-    void SummonedMovementInform(Creature* summoned, uint32 motionType, uint32 pointId) override
-    {
-        if (motionType == POINT_MOTION_TYPE && pointId == 0)
-            summoned->SetInCombatWithZone();
-    }
-
-    void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
-    {
-        switch (spellInfo->Id)
-        {
-            case SPELL_CHAINS_OF_KELTHUZAD: DoScriptText(urand(0, 1) ? SAY_CHAIN1 : SAY_CHAIN2, m_creature); break;
-            case SPELL_FROST_BLAST: if (urand(0, 1)) DoScriptText(SAY_FROST_BLAST, m_creature); break;
-            case SPELL_MANA_DETONATION: if (urand(0, 1)) DoScriptText(SAY_SPECIAL1_MANA_DET, m_creature); break;
-        }
-    }
-
-    void HandleLichKingAnswer()
-    {
-        // Start summoning Guardians of Icecrown
-        m_creature->CastSpell(nullptr, SPELL_SUMMON_PERIODIC_D, TRIGGERED_OLD_TRIGGERED);
-        // Start checking if Guardians are shackled or not
-        m_creature->CastSpell(nullptr, SPELL_GUARDIAN_INIT, TRIGGERED_OLD_TRIGGERED);
-
-        if (Creature* lichKing = m_instance->GetSingleCreatureFromStorage(NPC_THE_LICHKING))
-            DoScriptText(SAY_ANSWER_REQUEST, lichKing);
-
-        m_instance->DoUseDoorOrButton(GO_KELTHUZAD_WINDOW_1);
-        m_instance->DoUseDoorOrButton(GO_KELTHUZAD_WINDOW_2);
-        m_instance->DoUseDoorOrButton(GO_KELTHUZAD_WINDOW_3);
-        m_instance->DoUseDoorOrButton(GO_KELTHUZAD_WINDOW_4);
-        ResetTimer(KELTHUZAD_STOP_GUARDIAN_SPAWNS, 55s);
-    }
-
-    void ExecuteAction(uint32 action) override
-    {
-        switch (action)
-        {
-            case KELTHUZAD_PHASE_GUARDIANS:
-            {
-                if (m_creature->GetHealthPercent() < 40.0f)
-                {
-                    ResetTimer(KELTHUZAD_LICH_KING_ANSWER, 4000);
-                    DoScriptText(SAY_REQUEST_AID, m_creature);
-                    DisableCombatAction(action);
-                }
+                EnterEvadeMode();
                 return;
             }
         }
+        else
+            m_roomCheck -= diff;
+
+        if (m_phase == KelThuzadPhase::Waves || m_phase == KelThuzadPhase::Transition)
+        {
+            UpdateOpening(diff);
+            return;
+        }
+
+        if (m_phase == KelThuzadPhase::Guardians)
+            UpdateGuardians(diff);
+        else if (m_creature->GetHealthPercent() <= 40.f)
+        {
+            m_phase = KelThuzadPhase::Guardians;
+            m_guardianTimer = 4000;
+            DoBroadcastText(SAY_REQUEST_AID, m_creature);
+        }
+
+        BossAI::UpdateAI(diff);
     }
+
+    void JustSummoned(Creature* summon) override
+    {
+        if (summon->GetEntry() == NPC_SHADOW_FISSURE)
+        {
+            if (CanUseAbilities())
+                m_fissures.insert(summon->GetObjectGuid());
+            else
+                summon->ForcedDespawn(1);
+        }
+    }
+
+    void SummonedCreatureDespawn(Creature* summon) override
+    {
+        ObjectGuid const guid = summon->GetObjectGuid();
+        m_openingPacks.erase(guid);
+        m_marchingAdds.erase(guid);
+        m_guardians.erase(guid);
+        m_fissures.erase(guid);
+    }
+
+    void SummonedMovementInform(Creature* summon, uint32 type, uint32 point) override
+    {
+        if (type == POINT_MOTION_TYPE && point == POINT_MARCH_TO_CENTER && m_marchingAdds.count(summon->GetObjectGuid()))
+            EngageRoom(*summon);
+    }
+
+    void RequestShackleCheck() { m_checkShackles = true; }
+
+private:
+    void CheckShackles()
+    {
+        if (m_phase != KelThuzadPhase::Guardians || !CanUseAbilities())
+            return;
+
+        std::vector<Creature*> shackled;
+        for (ObjectGuid guid : m_guardians)
+            if (Creature* guardian = m_creature->GetMap()->GetCreature(guid); guardian && guardian->IsAlive() && IsShackled(*guardian))
+                shackled.push_back(guardian);
+
+        if (shackled.size() <= MAX_SHACKLES)
+            return;
+
+        DoBroadcastText(SAY_KELTHUZAD_SHACKLES_1, m_creature);
+        for (Creature* guardian : shackled)
+            for (uint32 spell : ShackleSpells)
+                guardian->RemoveAurasDueToSpell(spell);
+    }
+
+    static void EngageRoom(Creature& creature)
+    {
+        UnitAI* ai = creature.AI();
+        if (!ai)
+            return;
+
+        Player* nearest = nullptr;
+        for (Player* player : GetRoomPlayers(*creature.GetMap()))
+        {
+            if (!creature.CanAttack(player))
+                continue;
+
+            creature.EngageInCombatWith(player);
+            if (!nearest || creature.GetDistance(player) < creature.GetDistance(nearest))
+                nearest = player;
+        }
+
+        if (nearest && !creature.GetVictim())
+            ai->AttackStart(nearest);
+    }
+
+    Creature* SummonAdd(uint32 entry, Creature& portal, bool opening)
+    {
+        float x = portal.GetPositionX(), y = portal.GetPositionY(), z = portal.GetPositionZ();
+        if (opening)
+            portal.GetRandomPoint(x, y, z, 10.f, x, y, z);
+
+        Creature* summon = m_creature->SummonCreature(entry, x, y, z, portal.GetOrientation(), TEMPSPAWN_CORPSE_DESPAWN, 0);
+        if (!summon)
+            return nullptr;
+
+        summon->SetCanCallForAssistance(false);
+        if (opening)
+        {
+            m_openingPacks.insert(summon->GetObjectGuid());
+            if (UnitAI* ai = summon->AI())
+                ai->SetReactState(REACT_PASSIVE);
+            summon->GetMotionMaster()->MoveRandomAroundPoint(x, y, z, 3.f);
+        }
+        else
+        {
+            m_marchingAdds.insert(summon->GetObjectGuid());
+            if (UnitAI* ai = summon->AI())
+                ai->SetReactState(REACT_AGGRESSIVE);
+            summon->GetMotionMaster()->MovePoint(POINT_MARCH_TO_CENTER, RoomX, RoomY, RoomZ, FORCED_MOVEMENT_WALK);
+        }
+        return summon;
+    }
+
+    void UpdateOpening(uint32 diff)
+    {
+        m_openingTime += diff;
+        if (m_phase == KelThuzadPhase::Waves && m_openingTime >= StopWavesAt)
+        {
+            m_phase = KelThuzadPhase::Transition;
+            m_creature->InterruptNonMeleeSpells(false);
+            m_creature->RemoveAurasDueToSpell(SPELL_CHANNEL_VISUAL);
+            Despawn(m_openingPacks, true);
+            Despawn(m_marchingAdds, true);
+            DoBroadcastText(urand(SAY_AGGRO1, SAY_AGGRO3), m_creature);
+        }
+
+        if (m_openingTime >= ActivateAt)
+        {
+            m_phase = KelThuzadPhase::Combat;
+            m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
+            m_creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_UNINTERACTIBLE);
+            SetCombatMovement(true);
+            SetMeleeEnabled(true);
+            SetReactState(REACT_AGGRESSIVE);
+            EngageRoom(*m_creature);
+            AddInitialCooldowns();
+        }
+        else if (m_phase == KelThuzadPhase::Waves && m_openingTime >= m_nextWaveCheck)
+        {
+            m_nextWaveCheck = m_openingTime + 250;
+            SendReinforcements();
+        }
+    }
+
+    void SendReinforcements()
+    {
+        auto const portals = GetPortals(*m_creature->GetMap(), "KEL_THUZAD_WORLD_TRIGGERS_ADDS", NPC_ALCOVE_TRIGGER);
+        if (portals.size() != 7)
+            return;
+
+        for (size_t index = 0; index < std::size(Reinforcements); ++index)
+        {
+            Reinforcement const& wave = Reinforcements[index];
+            WaveProgress& progress = m_waves[index];
+            if (!progress.openingSpawned && m_openingTime >= wave.openingAt)
+            {
+                progress.openingSpawned = true;
+                for (Creature* portal : portals)
+                    for (uint32 count = 0; count < wave.openingCount; ++count)
+                        SummonAdd(wave.entry, *portal, true);
+            }
+
+            if (progress.band >= wave.bands.size())
+                continue;
+
+            WaveBand const& band = wave.bands[progress.band];
+            if (!band.count || m_openingTime < band.firstAt + progress.sentInBand * band.interval)
+                continue;
+
+            Creature& portal = *portals[urand(0, static_cast<uint32>(portals.size() - 1))];
+            if (SummonAdd(wave.entry, portal, false) && ++progress.sentInBand == band.count)
+            {
+                ++progress.band;
+                progress.sentInBand = 0;
+            }
+        }
+    }
+
+    void UpdateGuardians(uint32 diff)
+    {
+        if (m_checkShackles)
+        {
+            m_checkShackles = false;
+            CheckShackles();
+        }
+
+        if (!m_guardianTimer)
+            return;
+        if (m_guardianTimer > diff)
+        {
+            m_guardianTimer -= diff;
+            return;
+        }
+
+        if (!m_lichKingAnswered)
+        {
+            m_lichKingAnswered = true;
+            if (Creature* lichKing = m_instance->GetSingleCreatureFromStorage(NPC_THE_LICHKING, true))
+                DoBroadcastText(SAY_ANSWER_REQUEST, lichKing);
+            m_instance->SetKelThuzadWindowsOpen(true);
+            m_guardianTimer = 10000;
+            return;
+        }
+
+        m_guardianTimer = 1000;
+        auto const portals = GetPortals(*m_creature->GetMap(), "KEL_THUZAD_WORLD_TRIGGERS_GUARDIANS", NPC_GUARDIAN_TRIGGER);
+        if (portals.empty())
+            return;
+
+        Creature const& portal = *portals[urand(0, static_cast<uint32>(portals.size() - 1))];
+        if (Creature* guardian = m_creature->SummonCreature(NPC_GUARDIAN, portal.GetPositionX(), portal.GetPositionY(),
+            portal.GetPositionZ(), portal.GetOrientation(), TEMPSPAWN_CORPSE_DESPAWN, 0))
+        {
+            m_guardians.insert(guardian->GetObjectGuid());
+            EngageRoom(*guardian);
+            m_guardianTimer = ++m_guardiansSummoned == GuardianLimit ? 0 : 10000;
+        }
+    }
+
+    void Despawn(GuidSet& tracked, bool spareFighting = false, bool flee = false)
+    {
+        GuidSet summons;
+        summons.swap(tracked);
+        for (ObjectGuid guid : summons)
+            if (Creature* summon = m_creature->GetMap()->GetCreature(guid))
+            {
+                if (spareFighting && summon->IsAlive() && summon->IsInCombat())
+                    tracked.insert(guid);
+                else
+                {
+                    if (flee && summon->IsAlive())
+                        DoBroadcastText(EMOTE_FLEE, summon);
+                    RemoveEncounterSummon(*summon);
+                }
+            }
+    }
+
+    void StopEncounter(bool killed = false)
+    {
+        m_phase = KelThuzadPhase::Idle;
+        m_openingTime = 0;
+        m_nextWaveCheck = 0;
+        m_roomCheck = 0;
+        m_waves = {};
+        m_guardianTimer = 0;
+        m_guardiansSummoned = 0;
+        m_lichKingAnswered = false;
+        m_checkShackles = false;
+        m_creature->InterruptNonMeleeSpells(false);
+        m_creature->RemoveAurasDueToSpell(SPELL_CHANNEL_VISUAL);
+        Despawn(m_openingPacks);
+        Despawn(m_marchingAdds);
+        Despawn(m_guardians, false, killed);
+        Despawn(m_fissures);
+    }
+
+    instance_naxxramas* const m_instance;
+    KelThuzadPhase m_phase = KelThuzadPhase::Idle;
+    std::array<WaveProgress, std::size(Reinforcements)> m_waves{};
+    uint32 m_openingTime = 0;
+    uint32 m_nextWaveCheck = 0;
+    uint32 m_roomCheck = 0;
+    uint32 m_guardianTimer = 0;
+    uint32 m_guardiansSummoned = 0;
+    bool m_lichKingAnswered = false;
+    bool m_checkShackles = false;
+    GuidSet m_openingPacks;
+    GuidSet m_marchingAdds;
+    GuidSet m_guardians;
+    GuidSet m_fissures;
 };
 
-/*########################
-#   npc_icecrown_guardian
-########################*/
+static boss_kelthuzadAI* GetKelThuzadAI(Unit* unit)
+{
+    return unit && unit->GetEntry() == NPC_KELTHUZAD ? dynamic_cast<boss_kelthuzadAI*>(unit->AI()) : nullptr;
+}
 
-enum {
-    SPELL_GUARDIAN_PASSIVE      = 29897,
-    SPELL_GUARDIAN_SHACKLE      = 29899,
-    SPELL_BLOOD_TAP             = 28470,
-};
-
-// This NPC handles the spell sync between the player that is web wrapped (with a DoT) and the related Web Wrap NPC
 struct npc_icecrown_guardianAI : public ScriptedAI
 {
-    npc_icecrown_guardianAI(Creature* creature) : ScriptedAI(creature), m_instance(dynamic_cast<instance_naxxramas*>(creature->GetInstanceData()))
-    {
-        Reset();
-    }
-
-    instance_naxxramas* m_instance;
-
-    ObjectGuid m_victimGuid;
-    uint32 m_checkCurrentVictimTimer;
+    explicit npc_icecrown_guardianAI(Creature* creature) : ScriptedAI(creature) {}
 
     void Reset() override
     {
-        m_victimGuid.Clear();
-        m_checkCurrentVictimTimer = 2 * IN_MILLISECONDS;    // Check every 2 seconds that we still have the same target
-
-        DoCastSpellIfCan(nullptr, SPELL_GUARDIAN_PASSIVE, CAST_AURA_NOT_PRESENT);
-    }
-
-    void JustReachedHome() override
-    {
-        m_creature->ForcedDespawn();
-    }
-
-    void EnterEvadeMode() override
-    {
+        m_victim.Clear();
+        m_pendingTaps = 0;
         m_creature->RemoveAurasDueToSpell(SPELL_BLOOD_TAP);
-
-        ScriptedAI::EnterEvadeMode();
     }
 
-    void KilledUnit(Unit* /*victim*/) override
+    void JustReachedHome() override { m_creature->ForcedDespawn(); }
+
+    void AttackStart(Unit* target) override
     {
-        DoCastSpellIfCan(m_creature->GetVictim(), SPELL_BLOOD_TAP);
+        ScriptedAI::AttackStart(target);
+        if (Unit* victim = m_creature->GetVictim())
+            TrackVictim(*victim);
     }
 
-    void UpdateAI(const uint32 diff) override
+    void KilledUnit(Unit* victim) override
+    {
+        if (victim->IsPlayer())
+            ++m_pendingTaps;
+    }
+
+    void SpellHit(Unit* /*caster*/, SpellEntry const* spell) override
+    {
+        if (std::find(std::begin(ShackleSpells), std::end(ShackleSpells), spell->Id) == std::end(ShackleSpells) ||
+            !m_creature->HasAura(spell->Id))
+            return;
+
+        if (auto* ai = GetKelThuzadAI(m_creature->GetMap()->GetCreature(m_creature->GetSpawnerGuid())))
+            ai->RequestShackleCheck();
+    }
+
+    void UpdateAI(uint32 /*diff*/) override
     {
         if (!m_creature->SelectHostileTarget() || !m_creature->GetVictim())
             return;
 
-        if (m_checkCurrentVictimTimer < diff)
-        {
-            // Get current victim GUID if not already assigned
-            if (!m_victimGuid && m_creature->GetVictim())
-                m_victimGuid = m_creature->GetVictim()->GetObjectGuid();
-
-            // If we changed our target: cast Blood Tap
-            if (m_victimGuid != m_creature->GetVictim()->GetObjectGuid())
-            {
-                DoCastSpellIfCan(m_creature->GetVictim(), SPELL_BLOOD_TAP);
-                m_victimGuid = m_creature->GetVictim()->GetObjectGuid();
-            }
-            m_checkCurrentVictimTimer = 2 * IN_MILLISECONDS;    // Check every 2 seconds that we still have the same target
-        }
-        else
-            m_checkCurrentVictimTimer -= diff;
-
+        Unit* victim = m_creature->GetVictim();
+        TrackVictim(*victim);
+        if (m_pendingTaps && victim->IsAlive() && DoCastSpellIfCan(victim, SPELL_BLOOD_TAP) == CAST_OK)
+            --m_pendingTaps;
         DoMeleeAttackIfReady();
     }
+
+private:
+    void TrackVictim(Unit const& victim)
+    {
+        if (m_victim && m_victim != victim.GetObjectGuid())
+            ++m_pendingTaps;
+        m_victim = victim.GetObjectGuid();
+    }
+
+    ObjectGuid m_victim;
+    uint32 m_pendingTaps = 0;
 };
 
-// 28415 - Summon Type A Trigger
-// 28416 - Summon Type B Trigger
-// 28417 - Summon Type C Trigger
-// 28455 - Summon Type D Trigger
-struct TriggerKTAdd : public SpellScript
+struct npc_kelthuzad_shadow_fissureAI : public ScriptedAI
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
+    explicit npc_kelthuzad_shadow_fissureAI(Creature* creature) : ScriptedAI(creature)
     {
-        if (Unit* unitTarget = spell->GetUnitTarget())
-        {
-            uint32 summonId = 0;
-            switch (spell->m_spellInfo->Id)
-            {
-                case 28415: summonId = SPELL_SUMMON_TYPE_A; break;
-                case 28416: summonId = SPELL_SUMMON_TYPE_B; break;
-                case 28417: summonId = SPELL_SUMMON_TYPE_C; break;
-                case 28455: summonId = SPELL_SUMMON_TYPE_D; break;
-                default: break;
-            }
+        SetReactState(REACT_PASSIVE);
+        m_creature->SetCanEnterCombat(false);
+    }
 
-            if (summonId)
-                unitTarget->CastSpell(nullptr, summonId, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, spell->GetCaster()->GetObjectGuid(), nullptr);
+    void UpdateAI(uint32 diff) override
+    {
+        if (!m_blastTimer)
+            return;
+        if (m_blastTimer > diff)
+        {
+            m_blastTimer -= diff;
+            return;
         }
+
+        m_blastTimer = 0;
+        auto* ai = GetKelThuzadAI(m_creature->GetMap()->GetCreature(m_creature->GetSpawnerGuid()));
+        if (ai && ai->CanUseAbilities())
+        {
+            DoCastSpellIfCan(m_creature, SPELL_VOID_BLAST, CAST_TRIGGERED);
+            m_creature->ForcedDespawn(2250);
+        }
+        else
+            m_creature->ForcedDespawn();
+    }
+
+private:
+    uint32 m_blastTimer = 3000;
+};
+
+struct KelThuzadRoomTarget : public SpellScript
+{
+    SpellCastResult OnCheckCast(Spell* spell, bool /*strict*/) const override
+    {
+        auto* ai = GetKelThuzadAI(spell->GetCaster());
+        Unit* target = spell->m_targets.getUnitTarget();
+        if (!ai || !ai->CanUseAbilities() || !target || !target->IsAlive() || !IsInKelThuzadRoom(*target))
+            return SPELL_FAILED_BAD_TARGETS;
+
+        if (spell->m_spellInfo->Id != SPELL_FROSTBOLT && !IsRoomPlayer(*target))
+            return SPELL_FAILED_BAD_TARGETS;
+
+        if (spell->m_spellInfo->Id == SPELL_KELTHUZAD_DETONATE_MANA &&
+            (target->GetPowerType() != POWER_MANA || target->HasAura(SPELL_KELTHUZAD_DETONATE_MANA)))
+            return SPELL_FAILED_BAD_TARGETS;
+
+        return SPELL_CAST_OK;
     }
 };
 
-// 28408 - Chains of Kel'Thuzad
+struct KelThuzadFrostBlast : public KelThuzadRoomTarget, public AuraScript
+{
+    SpellCastResult OnCheckCast(Spell* spell, bool strict) const override
+    {
+        SpellCastResult const result = KelThuzadRoomTarget::OnCheckCast(spell, strict);
+        if (result != SPELL_CAST_OK)
+            return result;
+
+        Unit* caster = spell->GetCaster();
+        Unit* target = spell->m_targets.getUnitTarget();
+        if (target->HasAura(SPELL_KELTHUZAD_FROST_BLAST) || target->HasCharmer() ||
+            (!spell->GetScriptValue() && target == caster->GetVictim()))
+            return SPELL_FAILED_BAD_TARGETS;
+        return SPELL_CAST_OK;
+    }
+
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effect*/) const override
+    {
+        return IsRoomPlayer(*target) && target->GetObjectGuid() == spell->m_targets.getUnitTargetGuid();
+    }
+
+    void OnSuccessfulFinish(Spell* spell) const override
+    {
+        if (spell->GetScriptValue())
+            return;
+
+        Unit* caster = spell->GetCaster();
+        Unit* primary = spell->m_targets.getUnitTarget();
+        if (!primary || !primary->GetSpellAuraHolder(SPELL_KELTHUZAD_FROST_BLAST, caster->GetObjectGuid()))
+            return;
+
+        if (urand(0, 1))
+            DoBroadcastText(SAY_FROST_BLAST, caster);
+
+        auto candidates = GetRoomPlayers(*caster->GetMap());
+        GuidSet visited{primary->GetObjectGuid()};
+        std::vector<Unit*> frozen{primary};
+        for (size_t index = 0; index < frozen.size(); ++index)
+            for (Player* candidate : candidates)
+            {
+                if (candidate->HasAura(SPELL_KELTHUZAD_FROST_BLAST) || !frozen[index]->IsWithinDistInMap(candidate, 10.f) ||
+                    !visited.insert(candidate->GetObjectGuid()).second)
+                    continue;
+
+                SpellCastArgs args;
+                args.SetTarget(candidate).SetScriptValue(1);
+                caster->CastSpell(args, SPELL_KELTHUZAD_FROST_BLAST, TRIGGERED_OLD_TRIGGERED | TRIGGERED_IGNORE_COOLDOWNS);
+                if (candidate->GetSpellAuraHolder(SPELL_KELTHUZAD_FROST_BLAST, caster->GetObjectGuid()))
+                    frozen.push_back(candidate);
+            }
+    }
+
+    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
+    {
+        data.spellInfo = nullptr;
+        Unit* caster = aura->GetCaster();
+        auto* ai = GetKelThuzadAI(caster);
+        Unit* target = aura->GetTarget();
+        if (!ai || !ai->CanUseAbilities() || aura->GetAuraTicks() > 4 || !IsRoomPlayer(*target))
+            return;
+
+        int32 damage = target->GetMaxHealth() * 26 / 100;
+        target->CastCustomSpell(target, SPELL_FROST_BLAST_DAMAGE, &damage, nullptr, nullptr,
+            TRIGGERED_OLD_TRIGGERED, nullptr, aura, caster->GetObjectGuid());
+    }
+};
+
 struct ChainsKelThuzad : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
+    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effect*/) const override
     {
-        // Select four random players plus the main tank and mind control them all. Evil.
-        Creature* caster = (Creature*)spell->GetCaster();
-
-        if (!caster)
+        Unit* caster = spell->GetCaster();
+        auto* ai = GetKelThuzadAI(caster);
+        if (!ai || !ai->CanUseAbilities())
             return;
 
-        SelectAttackingTargetParams chainsParams;
-        chainsParams.range.minRange = 0;
-        chainsParams.range.maxRange = 100;
+        auto players = GetRoomPlayers(*caster->GetMap());
+        players.erase(std::remove_if(players.begin(), players.end(),
+            [](Player const* player) { return player->HasCharmer(); }), players.end());
+        if (players.size() <= 1)
+            return;
 
+        SelectAttackingTargetParams range;
+        range.range.minRange = 0.f;
+        range.range.maxRange = 100.f;
         std::vector<Unit*> targets;
-        // Skip the main tank because we will add it later
-        caster->SelectAttackingTargets(targets, ATTACKING_TARGET_ALL_SUITABLE, 0, nullptr, SELECT_FLAG_PLAYER | SELECT_FLAG_SKIP_TANK, chainsParams);
-
-        // Prevent the mind control to happen if all remaining players would be targeted
-        if (targets.size() <= MAX_CONTROLLED_TARGETS)
-            return;
+        caster->SelectAttackingTargets(targets, ATTACKING_TARGET_ALL_SUITABLE, 0, nullptr, SELECT_FLAG_PLAYER, range);
+        targets.erase(std::remove_if(targets.begin(), targets.end(), [&](Unit const* target)
+        {
+            return !IsRoomPlayer(*target) || target->HasCharmer();
+        }), targets.end());
 
         std::shuffle(targets.begin(), targets.end(), *GetRandomGenerator());
-        targets.resize(MAX_CONTROLLED_TARGETS);
+        Unit* tank = caster->GetVictim();
+        if (auto itr = std::find(targets.begin(), targets.end(), tank); itr != targets.end())
+            std::iter_swap(targets.begin(), itr);
 
-        DoBroadcastText(urand(0, 1) ? SAY_CHAIN1 : SAY_CHAIN2, caster);
-
-        // Mind control the random targets
-        for (auto& target : targets)
+        size_t const count = std::min({targets.size(), players.size() - 1, size_t(5)});
+        bool controlled = false;
+        for (size_t index = 0; index < count; ++index)
         {
-            caster->CastSpell(target, SPELL_CHAINS_OF_KELTHUZAD_TARGET, TRIGGERED_OLD_TRIGGERED);
-            target->CastSpell(target, SPELL_CHAINS_OF_KELTHUZAD_SCALE, TRIGGERED_OLD_TRIGGERED);
+            Unit* target = targets[index];
+            caster->CastSpell(target, SPELL_KELTHUZAD_CHAINS, TRIGGERED_OLD_TRIGGERED);
+            if (target->HasCharmer(caster->GetObjectGuid()))
+                controlled = true;
         }
 
-        // Mind control the main tank
-        caster->CastSpell(caster->GetVictim(), SPELL_CHAINS_OF_KELTHUZAD_TARGET, TRIGGERED_OLD_TRIGGERED);
-        caster->GetVictim()->CastSpell(caster->GetVictim(), SPELL_CHAINS_OF_KELTHUZAD_SCALE, TRIGGERED_OLD_TRIGGERED);
+        if (controlled)
+            DoBroadcastText(urand(0, 1) ? SAY_CHAIN1 : SAY_CHAIN2, caster);
     }
 };
 
-// 27808 - Frost Blast
-struct FrostBlast : public AuraScript
+struct KelThuzadChainsEffect : public AuraScript
 {
-    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& /* data */) const override
+    void OnAfterApply(Aura* aura, bool apply) const override
     {
-        Unit* caster = aura->GetCaster();
-        if (!caster)
+        if (aura->GetEffIndex() != EFFECT_INDEX_0)
             return;
 
-        // Do damage onto the player equal to 26% of his/her full hit points on every tick
         Unit* target = aura->GetTarget();
-        int32 basePointsDamage = target->GetMaxHealth() * 26 / 100;
-        caster->CastCustomSpell(target, SPELL_FROST_BLAST_DAMAGE, &basePointsDamage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED);
-    }
-};
-
-// 29897 - Guardian of Icecrown Passive
-struct GuardianPeriodic : public AuraScript
-{
-    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
-    {
-        // Periodically inform the instance if the target is controlled through Shackle Undead or not
-        if (Unit* target = aura->GetTarget())
+        if (!apply)
         {
-            if (target->HasAuraType(SPELL_AURA_MOD_STUN))   // Shackle Undead applies SPELL_AURA_MOD_STUN, so we cover all ranks of the spell this way
-                data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_GUARDIAN_SHACKLE); // Summon Ice Block
+            target->RemoveAurasDueToSpell(SPELL_KELTHUZAD_CHAINS_SCALE);
+            return;
+        }
+
+        if (Unit* caster = aura->GetCaster(); caster && target->HasCharmer(caster->GetObjectGuid()))
+        {
+            caster->getThreatManager().modifyThreatPercent(target, -100);
+            target->CastSpell(target, SPELL_KELTHUZAD_CHAINS_SCALE, TRIGGERED_OLD_TRIGGERED);
         }
     }
 };
 
-// 27819 - Detonate Mana
-struct DetonateManaKelThuzad : public AuraScript
+struct DetonateManaKelThuzad : public KelThuzadRoomTarget, public AuraScript
 {
     void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
     {
-        // 50% Mana Burn
-        data.caster = aura->GetTarget();
+        data.spellInfo = nullptr;
+        auto* ai = GetKelThuzadAI(aura->GetCaster());
+        Unit* target = aura->GetTarget();
+        if (!ai || !ai->CanUseAbilities() || aura->GetAuraTicks() != 1 || !IsRoomPlayer(*target))
+            return;
+
+        data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_MANA_EXPLOSION);
+        if (!data.spellInfo)
+            return;
+
+        data.caster = target;
         data.target = nullptr;
-        data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(27820);
-        data.basePoints[0] = (int32)aura->GetTarget()->GetPower(POWER_MANA) * 0.5f;
-        aura->GetTarget()->ModifyPower(POWER_MANA, -data.basePoints[0]);
+        data.basePoints[0] = target->GetPower(POWER_MANA) / 2;
+        target->ModifyPower(POWER_MANA, -data.basePoints[0]);
     }
 };
 
 void AddSC_boss_kelthuzad()
 {
-    Script* newScript = new Script;
-    newScript->Name = "boss_kelthuzad";
-    newScript->GetAI = &GetNewAIInstance<boss_kelthuzadAI>;
-    newScript->RegisterSelf();
+    Script* script = new Script;
+    script->Name = "boss_kelthuzad";
+    script->GetAI = &GetNewAIInstance<boss_kelthuzadAI>;
+    script->RegisterSelf();
 
-    newScript = new Script;
-    newScript->Name = "npc_icecrown_guardian";
-    newScript->GetAI = &GetNewAIInstance<npc_icecrown_guardianAI>;
-    newScript->RegisterSelf();
+    script = new Script;
+    script->Name = "npc_icecrown_guardian";
+    script->GetAI = &GetNewAIInstance<npc_icecrown_guardianAI>;
+    script->RegisterSelf();
 
-    RegisterSpellScript<TriggerKTAdd>("spell_trigger_KT_add");
+    script = new Script;
+    script->Name = "npc_kelthuzad_shadow_fissure";
+    script->GetAI = &GetNewAIInstance<npc_kelthuzad_shadow_fissureAI>;
+    script->RegisterSelf();
+
+    RegisterSpellScript<KelThuzadRoomTarget>("spell_kel_thuzad_room_target");
     RegisterSpellScript<ChainsKelThuzad>("spell_chains_kel_thuzad");
-    RegisterSpellScript<FrostBlast>("spell_kel_thuzad_frost_blast");
-    RegisterSpellScript<GuardianPeriodic>("spell_icecrown_guardian_periodic");
+    RegisterSpellScript<KelThuzadChainsEffect>("spell_kel_thuzad_chains_effect");
+    RegisterSpellScript<KelThuzadFrostBlast>("spell_kel_thuzad_frost_blast");
     RegisterSpellScript<DetonateManaKelThuzad>("spell_detonate_mana_kt");
 }

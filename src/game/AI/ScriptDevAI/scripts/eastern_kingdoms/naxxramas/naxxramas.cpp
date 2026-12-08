@@ -71,9 +71,7 @@ instance_naxxramas::instance_naxxramas(Map* map) : ScriptedInstance(map), Dialog
     m_livingPoisonTimer(0),
     m_despawnKTTriggerTimer(0),
     m_screamsTimer(2 * MINUTE * IN_MILLISECONDS),
-    isFaerlinaIntroDone(false),
-    m_shackledGuardians(0),
-    m_checkGuardiansTimer(0)
+    isFaerlinaIntroDone(false)
 {
     Initialize();
 }
@@ -151,6 +149,14 @@ static void ClearSapphironAuras(Player& player)
     player.RemoveAurasDueToSpell(SPELL_SAPPHIRON_BLIZZARD_CHILL);
 }
 
+static void ClearKelThuzadAuras(Player& player)
+{
+    player.RemoveAurasDueToSpell(SPELL_KELTHUZAD_CHAINS);
+    player.RemoveAurasDueToSpell(SPELL_KELTHUZAD_CHAINS_SCALE);
+    player.RemoveAurasDueToSpell(SPELL_KELTHUZAD_FROST_BLAST);
+    player.RemoveAurasDueToSpell(SPELL_KELTHUZAD_DETONATE_MANA);
+}
+
 void instance_naxxramas::OnPlayerEnter(Player* player)
 {
     // A persisted injection can outlive the attempt during a disconnect or restart.
@@ -168,6 +174,8 @@ void instance_naxxramas::OnPlayerEnter(Player* player)
 
     if (GetData(TYPE_SAPPHIRON) != IN_PROGRESS)
         ClearSapphironAuras(*player);
+    if (GetData(TYPE_KELTHUZAD) != IN_PROGRESS)
+        ClearKelThuzadAuras(*player);
 
     // A pending birth animation owns the spawn until its timer expires.
     if (GetData(TYPE_SAPPHIRON) == SPECIAL && !m_sapphironSpawnTimer)
@@ -178,6 +186,7 @@ void instance_naxxramas::OnPlayerLeave(Player* player)
 {
     player->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
     ClearSapphironAuras(*player);
+    ClearKelThuzadAuras(*player);
 
     if (Creature* maexxna = GetSingleCreatureFromStorage(NPC_MAEXXNA, true); maexxna && maexxna->AI())
         maexxna->AI()->ReceiveAIEvent(AI_EVENT_CUSTOM_A, player, player, 0);
@@ -254,24 +263,6 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
             if (creature->IsTemporarySummon())
                 m_gothikAdds.insert(creature->GetObjectGuid());
             break;
-        case NPC_SOUL_WEAVER:
-        case NPC_UNSTOPPABLE_ABOM:
-        case NPC_SOLDIER_FROZEN:
-            if (creature->IsTemporarySummon())
-            {
-                if (creature->GetSpawnerGuid().IsCreature())
-                {
-                    if (Creature* summoner = creature->GetMap()->GetCreature(creature->GetSpawnerGuid()))
-                    {
-                        if (summoner->GetEntry() == NPC_KELTHUZAD)
-                            return;
-                    }
-                }
-            }
-            break;
-        case NPC_GUARDIAN:
-            m_icrecrownGuardianList.push_back(creature->GetObjectGuid());
-            break;
     }
 }
 
@@ -336,6 +327,60 @@ void instance_naxxramas::UpdateSapphironDoor()
 {
     if (GameObject* door = GetSingleGameObjectFromStorage(GO_KELTHUZAD_WATERFALL_DOOR, true))
         SetEncounterDoorState(door, GetData(TYPE_SAPPHIRON) == DONE);
+}
+
+void instance_naxxramas::SetKelThuzadWindowsOpen(bool open)
+{
+    m_kelThuzadWindowsOpen = open;
+    for (uint32 entry : {GO_KELTHUZAD_WINDOW_1, GO_KELTHUZAD_WINDOW_2, GO_KELTHUZAD_WINDOW_3, GO_KELTHUZAD_WINDOW_4})
+        if (GameObject* window = GetSingleGameObjectFromStorage(entry, true))
+            SetEncounterDoorState(window, open);
+}
+
+void instance_naxxramas::UpdateKelThuzadObjects()
+{
+    uint32 const state = GetData(TYPE_KELTHUZAD);
+    if (GameObject* door = GetSingleGameObjectFromStorage(GO_KELTHUZAD_EXIT_DOOR, true))
+        SetEncounterDoorState(door, state != IN_PROGRESS);
+    SetKelThuzadWindowsOpen(state == DONE || (state == IN_PROGRESS && m_kelThuzadWindowsOpen));
+
+    if (GameObject* trigger = GetSingleGameObjectFromStorage(GO_KELTHUZAD_TRIGGER, true))
+    {
+        if ((state == IN_PROGRESS && !m_despawnKTTriggerTimer) || state == DONE)
+        {
+            trigger->SetLootState(GO_JUST_DEACTIVATED);
+            trigger->SetForcedDespawn();
+        }
+        else if (state == IN_PROGRESS)
+            trigger->SetGoState(GO_STATE_ACTIVE);
+        else
+        {
+            trigger->SetGoState(GO_STATE_READY);
+            if (!trigger->IsSpawned())
+                trigger->Respawn();
+            else
+                trigger->SetLootState(GO_READY);
+        }
+    }
+    else if (state == NOT_STARTED || state == FAIL)
+    {
+        // The spawn manager may have removed the rune from the map during the previous pull.
+        auto restoreTrigger = [this](GameObjectDataPair const& spawn)
+        {
+            if (spawn.second.mapid != instance->GetId() || spawn.second.id != GO_KELTHUZAD_TRIGGER)
+                return false;
+
+            uint32 const guid = spawn.first;
+            if (instance->GetPersistentState()->GetGORespawnTime(guid))
+            {
+                instance->GetPersistentState()->SaveGORespawnTime(guid, 0);
+                if (sObjectMgr.IsGameObjectDbGuidDynGuided(guid))
+                    instance->GetSpawnManager().RespawnGameObject(guid);
+            }
+            return true;
+        };
+        sObjectMgr.DoGOData(restoreTrigger);
+    }
 }
 
 void instance_naxxramas::UpdateSapphironSpawn(Player* player)
@@ -457,14 +502,22 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             SetEncounterDoorState(gameObject, GetData(TYPE_SAPPHIRON) == DONE);
             break;
         case GO_KELTHUZAD_EXIT_DOOR:
+            SetEncounterDoorState(gameObject, GetData(TYPE_KELTHUZAD) != IN_PROGRESS);
+            break;
         case GO_KELTHUZAD_WINDOW_1:
         case GO_KELTHUZAD_WINDOW_2:
         case GO_KELTHUZAD_WINDOW_3:
         case GO_KELTHUZAD_WINDOW_4:
+            SetEncounterDoorState(gameObject, m_kelThuzadWindowsOpen || GetData(TYPE_KELTHUZAD) == DONE);
             break;
         case GO_KELTHUZAD_TRIGGER:
-            if (m_auiEncounter[TYPE_KELTHUZAD] != NOT_STARTED) // Only spawn the visual trigger for Kel'Thuzad when encounter is not started
+            if ((GetData(TYPE_KELTHUZAD) == IN_PROGRESS && !m_despawnKTTriggerTimer) || GetData(TYPE_KELTHUZAD) == DONE)
+            {
                 gameObject->SetLootState(GO_JUST_DEACTIVATED);
+                gameObject->SetForcedDespawn();
+            }
+            else if (GetData(TYPE_KELTHUZAD) == IN_PROGRESS)
+                gameObject->SetGoState(GO_STATE_ACTIVE);
             break;
 
         // Eyes
@@ -931,47 +984,16 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 StartNextDialogueText(NPC_KELTHUZAD);
             break;
         case TYPE_KELTHUZAD:
+            if (m_auiEncounter[type] == data || m_auiEncounter[type] == DONE)
+                return;
+
             m_auiEncounter[type] = data;
-            DoUseDoorOrButton(GO_KELTHUZAD_EXIT_DOOR);
-            if (data == IN_PROGRESS)
-            {
-                DoUseDoorOrButton(GO_KELTHUZAD_TRIGGER);
-                m_despawnKTTriggerTimer = 5 * IN_MILLISECONDS;
-                if (Creature* kelthuzad = GetSingleCreatureFromStorage(NPC_KELTHUZAD))
-                    kelthuzad->AI()->DoCastSpellIfCan(nullptr, SPELL_CHANNEL_VISUAL);
-            }
-            if (data == FAIL)
-            {
-                if (GameObject* window = GetSingleGameObjectFromStorage(GO_KELTHUZAD_WINDOW_1))
-                    window->ResetDoorOrButton();
-                if (GameObject* window = GetSingleGameObjectFromStorage(GO_KELTHUZAD_WINDOW_2))
-                    window->ResetDoorOrButton();
-                if (GameObject* window = GetSingleGameObjectFromStorage(GO_KELTHUZAD_WINDOW_3))
-                    window->ResetDoorOrButton();
-                if (GameObject* window = GetSingleGameObjectFromStorage(GO_KELTHUZAD_WINDOW_4))
-                    window->ResetDoorOrButton();
-                if (GameObject* trigger = GetSingleGameObjectFromStorage(GO_KELTHUZAD_TRIGGER))
-                {
-                    trigger->SetRespawnTime(5);
-                    trigger->Respawn();
-                }
-                // Clear everything related to Guardians of Icecrown
-                m_icrecrownGuardianList.clear();
-                m_checkGuardiansTimer = 0;
-                m_shackledGuardians = 0;
-            }
-            if (data == DONE)
-            {
-                for (auto guardianGuid : m_icrecrownGuardianList)
-                {
-                    if (Creature* guardian = instance->GetCreature(guardianGuid))
-                    {
-                        if (guardian->AI())
-                            guardian->AI()->EnterEvadeMode();
-                        DoBroadcastText(EMOTE_FLEE, guardian);
-                    }
-                }
-            }
+            m_despawnKTTriggerTimer = data == IN_PROGRESS ? 5 * IN_MILLISECONDS : 0;
+            UpdateKelThuzadObjects();
+            if (data == DONE || data == FAIL)
+                for (auto const& reference : instance->GetPlayers())
+                    if (Player* player = reference.getSource())
+                        ClearKelThuzadAuras(*player);
             break;
     }
 
@@ -1026,6 +1048,7 @@ void instance_naxxramas::Load(const char* chrIn)
     UpdateHorsemenDoor();
     UpdateGluthDoors();
     UpdateSapphironDoor();
+    UpdateKelThuzadObjects();
     SetThaddiusCoilsOverloaded(GetData(TYPE_THADDIUS) == DONE);
     if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
         SetEncounterDoorState(exit, m_auiEncounter[TYPE_PATCHWERK] == DONE);
@@ -1126,15 +1149,10 @@ void instance_naxxramas::Update(uint32 diff)
 
     if (m_despawnKTTriggerTimer)
     {
-        if (m_despawnKTTriggerTimer < diff)
+        if (m_despawnKTTriggerTimer <= diff)
         {
-            if (GameObject* trigger = GetSingleGameObjectFromStorage(GO_KELTHUZAD_TRIGGER))
-            {
-                trigger->ResetDoorOrButton();
-                trigger->SetLootState(GO_JUST_DEACTIVATED);
-                trigger->SetForcedDespawn();
-            }
             m_despawnKTTriggerTimer = 0;
+            UpdateKelThuzadObjects();
         }
         else
             m_despawnKTTriggerTimer -= diff;
@@ -1161,25 +1179,6 @@ void instance_naxxramas::Update(uint32 diff)
         }
         else
             m_tauntTimer -= diff;
-    }
-
-    if (m_checkGuardiansTimer)
-    {
-        if (m_checkGuardiansTimer <= diff)
-        {
-            if (m_shackledGuardians > MAX_SHACKLES)
-            {
-                if (Creature* kelthuzad = GetSingleCreatureFromStorage(NPC_KELTHUZAD))
-                {
-                    DoBroadcastText(SAY_KELTHUZAD_SHACKLES_1, kelthuzad);
-                    kelthuzad->CastSpell(nullptr, SPELL_CLEAR_ALL_SHACKLES, TRIGGERED_OLD_TRIGGERED);
-                }
-            }
-            m_shackledGuardians = 0;
-            m_checkGuardiansTimer = 2 * IN_MILLISECONDS;
-        }
-        else
-            m_checkGuardiansTimer -= diff;
     }
 
     if (m_auiEncounter[TYPE_FOUR_HORSEMEN] == NOT_STARTED)
@@ -1340,11 +1339,8 @@ bool instance_naxxramas::DoHandleEvent(uint32 eventId)
             // Gluth owns the follow and devour actions, including on worlds with the old event rows.
             return true;
         case EVENT_CLEAR_SHACKLES:
-            m_shackledGuardians = 0;
-            m_checkGuardiansTimer = 2 * IN_MILLISECONDS;    // Check every two seconds how many Guardians of Icecrown are shackled
-            return true;
         case EVENT_GUARDIAN_SHACKLE:
-            ++m_shackledGuardians;
+            // Compatibility with worlds that still have the old guardian events bound.
             return true;
         default:
             break;
@@ -1489,12 +1485,13 @@ struct npc_living_poisonAI : public ScriptedAI
     void AttackStart(Unit* /*who*/) override {}
 };
 
-bool instance_naxxramas::DoHandleAreaTrigger(AreaTriggerEntry const* areaTrigger)
+bool instance_naxxramas::DoHandleAreaTrigger(Player* player, AreaTriggerEntry const* areaTrigger)
 {
     if (areaTrigger->id == AREATRIGGER_KELTHUZAD)
     {
-        if (GetData(TYPE_KELTHUZAD) == NOT_STARTED || GetData(TYPE_KELTHUZAD) == FAIL)
-            SetData(TYPE_KELTHUZAD, IN_PROGRESS);
+        if (GetData(TYPE_SAPPHIRON) == DONE && (GetData(TYPE_KELTHUZAD) == NOT_STARTED || GetData(TYPE_KELTHUZAD) == FAIL))
+            if (Creature* kelthuzad = GetSingleCreatureFromStorage(NPC_KELTHUZAD, true); kelthuzad && kelthuzad->AI())
+                kelthuzad->AI()->ReceiveAIEvent(AI_EVENT_CUSTOM_A, player, player, 0);
     }
 
     if (areaTrigger->id == AREATRIGGER_FAERLINA_INTRO)
@@ -1534,7 +1531,7 @@ bool AreaTrigger_at_naxxramas(Player* player, AreaTriggerEntry const* areaTrigge
         return false;
 
     if (auto* instance = (instance_naxxramas*)player->GetInstanceData())
-        return instance->DoHandleAreaTrigger(areaTrigger);
+        return instance->DoHandleAreaTrigger(player, areaTrigger);
 
     return false;
 }

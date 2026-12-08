@@ -128,6 +128,10 @@ enum
     NPC_UNSTOPPABLE_ABOM        = 16428,
     NPC_SOUL_WEAVER             = 16429,
     NPC_GUARDIAN                = 16441,
+    SPELL_KELTHUZAD_FROST_BLAST = 27808,
+    SPELL_KELTHUZAD_DETONATE_MANA = 27819,
+    SPELL_KELTHUZAD_CHAINS_SCALE = 28409,
+    SPELL_KELTHUZAD_CHAINS       = 28410,
 
     // Arachnid Quarter
     GO_ARAC_ANUB_DOOR           = 181126,                   // encounter door
@@ -219,7 +223,6 @@ enum
     SPELL_THADDIUS_POSITIVE_CHARGE_BUFF = 29659,
     SPELL_THADDIUS_NEGATIVE_CHARGE_BUFF = 29660,
     SPELL_CHANNEL_VISUAL        = 29423,                    // Periodically trigger 29422
-    SPELL_CLEAR_ALL_SHACKLES    = 29910,                    // Cast by Kel'Thuzad if more than three Guardians of Icecrown are controlled
 
     MAX_SHACKLES                = 3,                        // How many Guardians of Icecrown can be crowed control without Kel'Thuzad dispelling the shackles
 
@@ -324,10 +327,11 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
 
         // Kel'Thuzad
         void DoTaunt();
+        void SetKelThuzadWindowsOpen(bool open);
 
         bool DoHandleEvent(uint32 eventId);
 
-        bool DoHandleAreaTrigger(AreaTriggerEntry const* areaTrigger);
+        bool DoHandleAreaTrigger(Player* player, AreaTriggerEntry const* areaTrigger);
 
     protected:
         uint32 m_auiEncounter[MAX_ENCOUNTER];
@@ -341,7 +345,6 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         GuidSet m_razuviousUnderstudies;
         GuidSet m_gothikAdds;
         uint64 m_gothikAttempt = 0;
-        GuidList m_icrecrownGuardianList;
 
         uint32 m_sapphironSpawnTimer;
         uint32 m_tauntTimer;
@@ -349,8 +352,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         uint32 m_screamsTimer;
         uint32 m_horsemenTauntTimer;
         uint32 m_despawnKTTriggerTimer;
-        uint32 m_checkGuardiansTimer;
-        uint32 m_shackledGuardians;
+        bool m_kelThuzadWindowsOpen = false;
 
         bool isFaerlinaIntroDone;
 
@@ -361,6 +363,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void UpdateGluthDoors();
         void UpdateSapphironDoor();
         void UpdateSapphironSpawn(Player* player);
+        void UpdateKelThuzadObjects();
         void ResetThaddiusEncounter();
         void HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell);
         void ResetHorsemen();
