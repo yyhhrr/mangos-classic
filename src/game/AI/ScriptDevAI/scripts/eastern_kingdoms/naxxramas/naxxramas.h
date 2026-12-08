@@ -324,7 +324,6 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
 
         GuidList m_thaddiusTeslaCoilList;
         GuidSet m_gothikTriggerList;
-        GuidList m_zombieChowList;
         GuidList m_faerlinaFollowersList;
         GuidSet m_faerlinaWorshippers;
         GuidSet m_razuviousUnderstudies;
@@ -347,6 +346,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
 
     private:
         void UpdateHorsemenDoor();
+        void UpdateGluthDoors();
         void HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell);
         void ResetHorsemen();
         void DespawnHorsemenSummons();

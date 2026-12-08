@@ -17,228 +17,404 @@
 /* ScriptData
 SDName: Boss_Gluth
 SD%Complete: 99
-SDComment: Though gameplay is Blizzlike, logic in Zombie Chow Search and Call All Zombie Chow is guess work and can probably be improved.
-           Also, based on similar encounters, Trigger NPCs for the summoning should probably be spawned by a (currently unknown) spell
-           and the despawn of all adds should also be handled by a spell.
+SDComment: The original Decimate trigger condition is unknown.
 SDCategory: Naxxramas
 EndScriptData */
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
+#include "Maps/GridMap.h"
 #include "naxxramas.h"
 
 enum
 {
-    EMOTE_BOSS_GENERIC_ENRAGED      = 2384,
-    EMOTE_DEVOURS_ZOMBIE_CHOW       = 12242,
+    EMOTE_BOSS_GENERIC_ENRAGED       = 2384,
+    EMOTE_SPOTS_ZOMBIE_CHOW         = 12242,
+    EMOTE_DEVOURS_NEARBY_ZOMBIES    = 12348,
 
     SPELL_DOUBLE_ATTACK             = 19818,
-    SPELL_MORTALWOUND               = 25646,
+    SPELL_MORTAL_WOUND              = 25646,
     SPELL_DECIMATE                  = 28374,
     SPELL_DECIMATE_DAMAGE           = 28375,
     SPELL_FRENZY                    = 28371,
     SPELL_BERSERK                   = 26662,
     SPELL_TERRIFYING_ROAR           = 29685,
-    SPELL_SUMMON_ZOMBIE_CHOW        = 28216,                // Triggers 28217 every 6 secs
-    SPELL_CALL_ALL_ZOMBIE_CHOW      = 29681,                // Triggers 29682
-    SPELL_ZOMBIE_CHOW_SEARCH        = 28235,                // Triggers 28236 every 3 secs
-    SPELL_ZOMBIE_CHOW_SEARCH_HEAL   = 28238,                // Healing effect
-    SPELL_ZOMBIE_CHOW_SEARCH_KILL   = 28239,                // Zombie Chow Suicide effect
+    SPELL_SUMMON_ZOMBIE_CHOW_AURA   = 28216,
+    SPELL_ZOMBIE_CHOW_SEARCH        = 28235,
+    SPELL_ZOMBIE_CHOW_DEVOUR        = 28239,
 
-    NPC_WORLD_TRIGGER               = 15384,                // Handle the summoning of the zombie chow NPCs
+    WMO_NAXXRAMAS                   = 4489,
+    WMO_GLUTH_ROOM                  = 19900,
 };
+
+static constexpr char ZombieSpawnPoints[] = "GLUTH_WORLD_TRIGGER_ZOMBIE_CHOW";
+static constexpr auto ZombieSpawnInterval = 6s;
+static constexpr auto DevourDelay = 1500ms;
+static constexpr auto DecimateDevourDelay = 7s;
+static constexpr auto BerserkDelay = 15s;
+static constexpr float DevourDistance = 10.0f;
 
 enum GluthActions
 {
-    GLUTH_CHOW_DELAY,
     GLUTH_MORTAL_WOUND,
-    GLUTH_DECIMATE,
-    GLUTH_ENRAGE,
+    GLUTH_FRENZY,
     GLUTH_ROAR,
+    GLUTH_DECIMATE,
     GLUTH_BERSERK,
+    GLUTH_DEVOUR_CHOW,
+    GLUTH_DEVOUR_DECIMATED_CHOW,
     GLUTH_ACTION_MAX,
+
+    GLUTH_SUMMON_CHOW,
 };
 
 struct boss_gluthAI : public BossAI
 {
-    boss_gluthAI(Creature* creature) : BossAI(creature, GLUTH_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_gluthAI(Creature* creature) : BossAI(creature, GLUTH_ACTION_MAX),
+        m_instance(creature->GetInstanceData())
     {
         SetDataType(TYPE_GLUTH);
-        AddCombatAction(GLUTH_CHOW_DELAY, true);
-        AddCombatAction(GLUTH_MORTAL_WOUND, 10u * IN_MILLISECONDS);
-        AddCombatAction(GLUTH_DECIMATE, 105u * IN_MILLISECONDS);
-        AddCombatAction(GLUTH_ENRAGE, 10u * IN_MILLISECONDS);
-        AddCombatAction(GLUTH_ROAR, 20u * IN_MILLISECONDS);
-        AddCombatAction(GLUTH_BERSERK, uint32(390 * IN_MILLISECONDS)); // ~15 seconds after the third Decimate
-    }
-
-    ScriptedInstance* m_instance;
-
-    ObjectGuid m_zombieChow;
-
-    uint32 GetSubsequentActionTimer(uint32 id)
-    {
-        switch (id)
+        AddCombatAction(GLUTH_MORTAL_WOUND, 10s);
+        AddCombatAction(GLUTH_FRENZY, 10s);
+        AddCombatAction(GLUTH_ROAR, 20s);
+        AddCombatAction(GLUTH_DECIMATE, true);
+        AddCombatAction(GLUTH_BERSERK, true);
+        AddCombatAction(GLUTH_DEVOUR_CHOW, true);
+        AddCombatAction(GLUTH_DEVOUR_DECIMATED_CHOW, true);
+        AddCustomAction(GLUTH_SUMMON_CHOW, true, [this]()
         {
-            case GLUTH_MORTAL_WOUND: return 10u * IN_MILLISECONDS;
-            case GLUTH_ENRAGE: return urand(10, 12) * IN_MILLISECONDS;
-            case GLUTH_ROAR: return 20u * IN_MILLISECONDS;
-            case GLUTH_DECIMATE: return urand(100, 110) * IN_MILLISECONDS;
-            case GLUTH_BERSERK: return 5 * MINUTE * IN_MILLISECONDS;
-            default: return 0; // never occurs but for compiler
-        }
+            if (!IsEncounterActive())
+                return;
+
+            SummonZombie();
+            ResetTimer(GLUTH_SUMMON_CHOW, ZombieSpawnInterval);
+        }, TIMER_COMBAT_COMBAT);
     }
 
-    void ReceiveAIEvent(AIEventType eventType, Unit* /*sender*/, Unit* invoker, uint32 /*miscValue*/) override
+    void Reset() override
     {
-        if (eventType == AI_EVENT_CUSTOM_A)
-        {
-            m_zombieChow = invoker->GetObjectGuid();
-            DoBroadcastText(EMOTE_DEVOURS_ZOMBIE_CHOW, m_creature, invoker);
-            ResetCombatAction(GLUTH_CHOW_DELAY, 1500);
-        }
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        BossAI::JustDied(killer);
-        StopSummoning();
+        StopEncounter();
+        BossAI::Reset();
+        // The AI owns these abilities even when the world still has the old spell list.
+        m_creature->SetSpellList(0);
     }
 
     void Aggro(Unit* who) override
     {
         BossAI::Aggro(who);
+        if (!IsEncounterActive())
+            return;
 
-        DoCastSpellIfCan(nullptr, SPELL_ZOMBIE_CHOW_SEARCH, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);     // Aura periodically looking for NPC 16360
-        DoCastSpellIfCan(nullptr, SPELL_CALL_ALL_ZOMBIE_CHOW, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);   // Aura periodically calling all NPCs 16360
+        DoCastSpellIfCan(nullptr, SPELL_ZOMBIE_CHOW_SEARCH, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
         DoCastSpellIfCan(nullptr, SPELL_DOUBLE_ATTACK, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
-
-        // Add zombies summoning aura to the three triggers
-        auto creatureList = m_creature->GetMap()->GetCreatures("GLUTH_WORLD_TRIGGER_ZOMBIE_CHOW");
-        if (creatureList)
-            for (auto& trigger : *creatureList)
-                trigger->CastSpell(trigger, SPELL_SUMMON_ZOMBIE_CHOW, TRIGGERED_OLD_TRIGGERED);
+        ResetTimer(GLUTH_SUMMON_CHOW, ZombieSpawnInterval);
+        // Classic Era does not use a fixed timer. Retain the legacy cadence until the trigger is known.
+        ResetCombatAction(GLUTH_DECIMATE, 105s);
     }
 
     void EnterEvadeMode() override
     {
+        StopEncounter();
         BossAI::EnterEvadeMode();
-        StopSummoning();
     }
 
-    void StopSummoning()
+    void JustDied(Unit* killer) override
     {
-        // Remove summoning aura from triggers
-        auto creatureList = m_creature->GetMap()->GetCreatures("GLUTH_WORLD_TRIGGER_ZOMBIE_CHOW");
-        if (creatureList)
-            for (auto& trigger : *creatureList)
-                trigger->RemoveAllAuras();
+        StopEncounter();
+        BossAI::JustDied(killer);
     }
 
-    void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
+    void JustSummoned(Creature* summon) override
     {
-        if (spellInfo->Id == SPELL_FRENZY)
-            DoBroadcastText(EMOTE_BOSS_GENERIC_ENRAGED, m_creature);
+        if (summon->GetEntry() != NPC_ZOMBIE_CHOW || !summon->IsTemporarySummon() ||
+            summon->GetSpawnerGuid() != m_creature->GetObjectGuid())
+            return;
+
+        if (!IsEncounterActive())
+        {
+            static_cast<TemporarySpawn*>(summon)->UnSummon();
+            return;
+        }
+
+        m_zombies.insert(summon->GetObjectGuid());
+        summon->SetInCombatWithZone();
+    }
+
+    void SummonedCreatureDespawn(Creature* summon) override
+    {
+        ObjectGuid const guid = summon->GetObjectGuid();
+        m_zombies.erase(guid);
+        m_decimatedZombies.erase(guid);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        BossAI::UpdateAI(diff);
+        if (!IsEncounterActive())
+            return;
+
+        // Fear or a stun can prevent starting a follow at the moment Decimate hits.
+        for (ObjectGuid guid : m_decimatedZombies)
+        {
+            Creature* zombie = m_creature->GetMap()->GetCreature(guid);
+            if (zombie && zombie->IsAlive() && !zombie->hasUnitState(UNIT_STAT_LOST_CONTROL) &&
+                zombie->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE)
+                zombie->GetMotionMaster()->MoveFollow(m_creature, CONTACT_DISTANCE, 0.0f);
+        }
     }
 
     void ExecuteAction(uint32 action) override
     {
-        if (!m_instance)
+        if (!IsEncounterActive())
             return;
 
         switch (action)
         {
-            case GLUTH_CHOW_DELAY:
-            {
-                Creature* zombieChow = m_creature->GetMap()->GetCreature(m_zombieChow);
-                if (!zombieChow || !zombieChow->IsAlive() || (DoCastSpellIfCan(zombieChow, SPELL_ZOMBIE_CHOW_SEARCH_KILL) == CAST_OK))
+            case GLUTH_MORTAL_WOUND:
+                if (DoCastSpellIfCan(m_creature->GetVictim(), SPELL_MORTAL_WOUND) == CAST_OK)
+                    ResetCombatAction(action, 10s);
+                break;
+            case GLUTH_FRENZY:
+                if (DoCastSpellIfCan(nullptr, SPELL_FRENZY) == CAST_OK)
+                {
+                    DoBroadcastText(EMOTE_BOSS_GENERIC_ENRAGED, m_creature);
+                    ResetCombatAction(action, RandomTimer(10s, 12s));
+                }
+                break;
+            case GLUTH_ROAR:
+                if (DoCastSpellIfCan(nullptr, SPELL_TERRIFYING_ROAR) == CAST_OK)
+                    ResetCombatAction(action, 20s);
+                break;
+            case GLUTH_DECIMATE:
+                if (DoCastSpellIfCan(nullptr, SPELL_DECIMATE) != CAST_OK)
+                    ResetCombatAction(action, 1s);
+                break;
+            case GLUTH_BERSERK:
+                if (DoCastSpellIfCan(nullptr, SPELL_BERSERK) == CAST_OK)
                     DisableCombatAction(action);
+                break;
+            case GLUTH_DEVOUR_CHOW:
+            {
+                Creature* zombie = m_creature->GetMap()->GetCreature(m_devourTarget);
+                m_devourTarget = ObjectGuid();
+                DisableCombatAction(action);
+                if (zombie)
+                    DevourZombie(*zombie);
+                break;
+            }
+            case GLUTH_DEVOUR_DECIMATED_CHOW:
+            {
+                DisableCombatAction(action);
+                bool devoured = false;
+                GuidSet const targets = m_decimatedZombies;
+                for (ObjectGuid guid : targets)
+                    if (Creature* zombie = m_creature->GetMap()->GetCreature(guid); zombie && DevourZombie(*zombie))
+                        devoured = true;
+
+                if (devoured)
+                    DoBroadcastText(EMOTE_DEVOURS_NEARBY_ZOMBIES, m_creature);
                 break;
             }
         }
     }
+
+    bool CanDecimate(Unit& target) const
+    {
+        if (!IsEncounterActive() || !target.IsAlive())
+            return false;
+
+        if (IsEncounterZombie(target))
+            return true;
+
+        if (!target.IsPlayer() || !m_creature->getThreatManager().HasThreat(&target, true))
+            return false;
+
+        auto const& home = m_creature->GetRespawnPosition();
+        if (std::abs(target.GetPositionZ() - home.z) > 12.0f)
+            return false;
+
+        uint32 flags;
+        int32 adt, root, group;
+        float const x = target.GetPositionX();
+        float const y = target.GetPositionY();
+        if (target.GetMap()->GetTerrain()->GetAreaInfo(x, y, target.GetPositionZ(), flags, adt, root, group))
+            return root == WMO_NAXXRAMAS && group == WMO_GLUTH_ROOM;
+
+        // Approximate the room footprint when WMO area data are unavailable.
+        return x >= 3231.0f && x <= 3354.0f && y >= -3210.0f && y <= -3087.0f &&
+            x + y < 238.5f;
+    }
+
+    void HandleDecimateHit(Unit& target)
+    {
+        if (!IsEncounterActive() || !target.IsAlive() || !m_zombies.count(target.GetObjectGuid()))
+            return;
+
+        if (m_decimatedZombies.insert(target.GetObjectGuid()).second)
+        {
+            target.AI()->SetReactState(REACT_PASSIVE);
+            target.AI()->SetCombatScriptStatus(true);
+            target.AttackStop();
+            target.SetTarget(nullptr);
+            target.getThreatManager().modifyAllThreatPercent(-100);
+        }
+    }
+
+    void HandleDecimateFinish()
+    {
+        if (!IsEncounterActive())
+            return;
+
+        ResetCombatAction(GLUTH_DECIMATE, RandomTimer(100s, 110s));
+        ResetCombatAction(GLUTH_DEVOUR_DECIMATED_CHOW, DecimateDevourDelay);
+        if (++m_decimateCount == 3)
+            ResetCombatAction(GLUTH_BERSERK, BerserkDelay);
+    }
+
+    bool IsDevourSearchTarget(Unit const& target) const
+    {
+        return IsEncounterActive() && IsEncounterZombie(target) && m_creature->IsWithinLOSInMap(&target);
+    }
+
+    void QueueDevour(Unit& target)
+    {
+        if (m_devourTarget || !IsDevourSearchTarget(target))
+            return;
+
+        m_devourTarget = target.GetObjectGuid();
+        DoBroadcastText(EMOTE_SPOTS_ZOMBIE_CHOW, m_creature, &target);
+        ResetCombatAction(GLUTH_DEVOUR_CHOW, DevourDelay);
+    }
+
+private:
+    bool IsEncounterActive() const
+    {
+        return m_instance && m_instance->GetData(TYPE_GLUTH) == IN_PROGRESS &&
+            m_creature->IsInCombat() && m_creature->IsAlive();
+    }
+
+    bool IsEncounterZombie(Unit const& target) const
+    {
+        return target.IsAlive() && m_zombies.count(target.GetObjectGuid());
+    }
+
+    bool DevourZombie(Creature& zombie)
+    {
+        if (!IsDevourSearchTarget(zombie) || !m_creature->IsWithinDistInMap(&zombie, DevourDistance))
+            return false;
+
+        if (m_creature->CastSpell(&zombie, SPELL_ZOMBIE_CHOW_DEVOUR, TRIGGERED_OLD_TRIGGERED) != SPELL_CAST_OK ||
+            zombie.IsAlive())
+            return false;
+
+        m_creature->ModifyHealth(m_creature->GetMaxHealth() / 20);
+        return true;
+    }
+
+    void SummonZombie()
+    {
+        auto const* triggers = m_creature->GetMap()->GetCreatures(ZombieSpawnPoints);
+        if (!triggers)
+            return;
+
+        std::vector<Creature*> vents;
+        for (Creature* trigger : *triggers)
+            if (trigger && trigger->IsInWorld() && trigger->IsAlive())
+                vents.push_back(trigger);
+
+        if (vents.empty())
+            return;
+
+        Creature* vent = vents[urand(0, static_cast<uint32>(vents.size() - 1))];
+        m_creature->SummonCreature(NPC_ZOMBIE_CHOW, vent->GetPositionX(), vent->GetPositionY(),
+            vent->GetPositionZ(), vent->GetOrientation(), TEMPSPAWN_CORPSE_TIMED_DESPAWN, 2 * IN_MILLISECONDS, false, true);
+    }
+
+    void StopEncounter()
+    {
+        DisableCombatAction(GLUTH_DECIMATE);
+        DisableCombatAction(GLUTH_BERSERK);
+        DisableTimer(GLUTH_SUMMON_CHOW);
+        DisableCombatAction(GLUTH_DEVOUR_CHOW);
+        DisableCombatAction(GLUTH_DEVOUR_DECIMATED_CHOW);
+        m_devourTarget = ObjectGuid();
+        m_decimateCount = 0;
+
+        m_creature->RemoveAurasDueToSpell(SPELL_ZOMBIE_CHOW_SEARCH);
+        if (auto const* triggers = m_creature->GetMap()->GetCreatures(ZombieSpawnPoints))
+            for (Creature* trigger : *triggers)
+                trigger->RemoveAurasDueToSpell(SPELL_SUMMON_ZOMBIE_CHOW_AURA);
+
+        m_decimatedZombies.clear();
+        GuidSet zombies;
+        zombies.swap(m_zombies);
+        for (ObjectGuid guid : zombies)
+            if (Creature* zombie = m_creature->GetMap()->GetCreature(guid); zombie && !zombie->GetMap()->IsInRemoveList(zombie))
+                static_cast<TemporarySpawn*>(zombie)->UnSummon();
+    }
+
+    InstanceData* const m_instance;
+    GuidSet m_zombies;
+    GuidSet m_decimatedZombies;
+    ObjectGuid m_devourTarget;
+    uint32 m_decimateCount = 0;
 };
 
 // 28374 - Decimate
 struct Decimate : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx ) const override
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex effIdx) const override
     {
-        if (effIdx == EFFECT_INDEX_0)
-        {
-            if (Unit* unitTarget = spell->GetUnitTarget())
-            {
-                // Reduce all players and Zombie Chow NPCs HP to 5% max HP
-                // Return if not player, pet nor Zombie Chow NPC
-                if (unitTarget->GetTypeId() == TYPEID_UNIT && !unitTarget->IsControlledByPlayer() && unitTarget->GetEntry() != NPC_ZOMBIE_CHOW)
-                    return;
+        if (effIdx != EFFECT_INDEX_0)
+            return true;
 
-                int32 damage = unitTarget->GetHealth() - unitTarget->GetMaxHealth() * 0.05f;
-                if (damage > 0)
-                    spell->GetCaster()->CastCustomSpell(unitTarget, SPELL_DECIMATE_DAMAGE, &damage, nullptr, nullptr, TRIGGERED_INSTANT_CAST);
-            }
-        }
+        auto* ai = dynamic_cast<boss_gluthAI*>(spell->GetCaster()->AI());
+        return ai && ai->CanDecimate(*target);
     }
-};
 
-// 29682 - Call All Zombie Chow
-struct CallAllZombies : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx ) const override
+    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
-        if (effIdx == EFFECT_INDEX_0)
+        Unit* target = spell->GetUnitTarget();
+        if (effIdx != EFFECT_INDEX_0 || !target || !target->IsAlive())
+            return;
+
+        auto* ai = dynamic_cast<boss_gluthAI*>(spell->GetCaster()->AI());
+        if (!ai || !ai->CanDecimate(*target))
+            return;
+
+        uint32 const remainingHealth = std::max(1u, target->GetMaxHealth() / 20);
+        if (uint32 const health = target->GetHealth(); health > remainingHealth)
         {
-            if (Unit* unitTarget = spell->GetUnitTarget())
-            {
-                if (unitTarget->IsAlive())
-                {
-                    float radius = GetSpellRadius(sSpellRadiusStore.LookupEntry(spell->m_spellInfo->EffectRadiusIndex[effIdx]));
-                    unitTarget->GetMotionMaster()->MoveFollow(spell->GetCaster(), radius, 0);
-                }
-            }
+            int32 damage = health - remainingHealth;
+            spell->GetCaster()->CastCustomSpell(target, SPELL_DECIMATE_DAMAGE, &damage, nullptr, nullptr, TRIGGERED_INSTANT_CAST);
         }
+
+        ai->HandleDecimateHit(*target);
+    }
+
+    void OnSuccessfulFinish(Spell* spell) const override
+    {
+        if (auto* ai = dynamic_cast<boss_gluthAI*>(spell->GetCaster()->AI()))
+            ai->HandleDecimateFinish();
     }
 };
 
 // 28236 - Zombie Chow Search
 struct ZombieChowSearch : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx ) const override
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effIdx*/) const override
     {
-        if (effIdx == EFFECT_INDEX_0)
-        {
-            if (Unit* unitTarget = spell->GetUnitTarget())
-            {
-                if (!unitTarget->IsAlive())
-                    return;
-
-                Unit* caster = spell->GetCaster();
-                if (caster->AI())
-                    caster->AI()->SendAIEvent(AI_EVENT_CUSTOM_A, unitTarget, caster); // gluth send to itself
-            }
-        }
+        auto* ai = dynamic_cast<boss_gluthAI*>(spell->GetCaster()->AI());
+        return ai && ai->IsDevourSearchTarget(*target);
     }
-};
 
-// 28238 - Zombie Chow Search
-struct ZombieChowSearchHeal : public SpellScript
-{
     void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
         Unit* target = spell->GetUnitTarget();
-        if (effIdx == EFFECT_INDEX_0)
-            target->SetHealth(target->GetHealth() + target->GetMaxHealth() * 0.05f); // Gain 5% heal
-    }
-};
-
-// 28239 - Zombie Chow Search
-struct ZombieChowSingleTargetInstakill : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
-    {
-        Unit* target = spell->GetUnitTarget();
-        if (effIdx == EFFECT_INDEX_0)
-            target->CastSpell(nullptr, SPELL_ZOMBIE_CHOW_SEARCH_HEAL, TRIGGERED_INSTANT_CAST);
+        if (effIdx == EFFECT_INDEX_0 && target)
+            if (auto* ai = dynamic_cast<boss_gluthAI*>(spell->GetCaster()->AI()))
+                ai->QueueDevour(*target);
     }
 };
 
@@ -250,8 +426,5 @@ void AddSC_boss_gluth()
     newScript->RegisterSelf();
 
     RegisterSpellScript<Decimate>("spell_gluth_decimate");
-    RegisterSpellScript<CallAllZombies>("spell_gluth_call_all_zombies");
     RegisterSpellScript<ZombieChowSearch>("spell_gluth_zombie_search");
-    RegisterSpellScript<ZombieChowSearchHeal>("spell_gluth_zombie_search_heal");
-    RegisterSpellScript<ZombieChowSingleTargetInstakill>("spell_gluth_single_target_instakill");
 }

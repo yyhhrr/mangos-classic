@@ -204,11 +204,6 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
         case NPC_TOXIC_TUNNEL:
             creature->SetCanEnterCombat(false);
             break;
-        case NPC_ZOMBIE_CHOW:
-        {
-            m_zombieChowList.push_back(creature->GetObjectGuid());
-            break;
-        }
         case NPC_NAXXRAMAS_CULTIST:
         case NPC_NAXXRAMAS_ACOLYTE:
         {
@@ -299,6 +294,19 @@ void instance_naxxramas::UpdateHorsemenDoor()
         SetHorsemenDoorState(door, GetData(TYPE_GOTHIK), GetData(TYPE_FOUR_HORSEMEN));
 }
 
+static void SetThaddiusEntranceState(GameObject* door, uint32 gluth, uint32 thaddius)
+{
+    SetEncounterDoorState(door, gluth == DONE && thaddius != IN_PROGRESS);
+}
+
+void instance_naxxramas::UpdateGluthDoors()
+{
+    if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_GLUT_EXIT_DOOR, true))
+        SetEncounterDoorState(exit, GetData(TYPE_GLUTH) == DONE);
+    if (GameObject* entrance = GetSingleGameObjectFromStorage(GO_CONS_THAD_DOOR, true))
+        SetThaddiusEntranceState(entrance, GetData(TYPE_GLUTH), GetData(TYPE_THADDIUS));
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
@@ -359,9 +367,10 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             SetEncounterDoorState(gameObject, m_auiEncounter[TYPE_PATCHWERK] == DONE);
             break;
         case GO_CONS_GLUT_EXIT_DOOR:
+            SetEncounterDoorState(gameObject, GetData(TYPE_GLUTH) == DONE);
+            break;
         case GO_CONS_THAD_DOOR:
-            if (m_auiEncounter[TYPE_GLUTH] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            SetThaddiusEntranceState(gameObject, GetData(TYPE_GLUTH), GetData(TYPE_THADDIUS));
             break;
         case GO_CONS_NOX_TESLA_FEUGEN:
         case GO_CONS_NOX_TESLA_STALAGG:
@@ -461,10 +470,6 @@ void instance_naxxramas::OnCreatureDeath(Creature* creature)
                 if (Creature* kt = GetSingleCreatureFromStorage(NPC_KELTHUZAD, true))
                     DoBroadcastText(SAY_KELTHUZAD_CAT_DIED, kt);
             break;
-        case NPC_ZOMBIE_CHOW:
-            creature->ForcedDespawn(2000);
-            m_zombieChowList.remove(creature->GetObjectGuid());
-            break;
         case NPC_UNREL_TRAINEE:
         case NPC_UNREL_DEATH_KNIGHT:
         case NPC_UNREL_RIDER:
@@ -527,7 +532,6 @@ void instance_naxxramas::OnCreatureRespawn(Creature* creature)
             if (!creature->IsTemporarySummon())
                 break;
             [[fallthrough]];
-        case NPC_ZOMBIE_CHOW:
         case NPC_GUARDIAN:
         case NPC_CORPSE_SCARAB:
             creature->SetInCombatWithZone();
@@ -791,12 +795,11 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 CleanUpGrobbulus();
             break;
         case TYPE_GLUTH:
+            if (m_auiEncounter[type] == data || m_auiEncounter[type] == DONE)
+                return;
+
             m_auiEncounter[type] = data;
-            if (data == DONE)
-            {
-                DoUseDoorOrButton(GO_CONS_GLUT_EXIT_DOOR);
-                DoUseDoorOrButton(GO_CONS_THAD_DOOR);
-            }
+            UpdateGluthDoors();
             break;
         case TYPE_THADDIUS:
             // Only process real changes here
@@ -833,8 +836,7 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 if (GameObject* feugenTesla = GetSingleGameObjectFromStorage(GO_CONS_NOX_TESLA_FEUGEN))
                     feugenTesla->SetGoState(GO_STATE_ACTIVE);
             }
-            if (data != SPECIAL)
-                DoUseDoorOrButton(GO_CONS_THAD_DOOR, data);
+            UpdateGluthDoors();
             if (data == DONE)
             {
                 DoUseDoorOrButton(GO_CONS_EYE_RAMP);
@@ -944,6 +946,7 @@ void instance_naxxramas::Load(const char* chrIn)
         m_auiEncounter[TYPE_GOTHIK] = NOT_STARTED;
 
     UpdateHorsemenDoor();
+    UpdateGluthDoors();
     if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
         SetEncounterDoorState(exit, m_auiEncounter[TYPE_PATCHWERK] == DONE);
     OUT_LOAD_INST_DATA_COMPLETE;
@@ -1254,30 +1257,12 @@ void instance_naxxramas::DoTaunt()
     }
 }
 
-// Used in Gluth fight: move all spawned Zombie Chow towards Gluth to be devoured
 bool instance_naxxramas::DoHandleEvent(uint32 eventId)
 {
     switch (eventId)
     {
         case EVENT_ID_DECIMATE:
-            if (Creature* gluth = GetSingleCreatureFromStorage(NPC_GLUTH))
-            {
-                for (auto& zombieGuid : m_zombieChowList)
-                {
-                    if (Creature* zombie = instance->GetCreature(zombieGuid))
-                    {
-                        if (zombie->IsAlive())
-                        {
-                            zombie->AI()->SetReactState(REACT_PASSIVE);
-                            zombie->AttackStop();
-                            zombie->SetTarget(nullptr);
-                            zombie->AI()->DoResetThreat();
-                            zombie->GetMotionMaster()->MovePoint(0, gluth->GetPositionX(), gluth->GetPositionY(), gluth->GetPositionZ());
-                        }
-                    }
-                }
-                return false;
-            }
+            // Gluth owns the follow and devour actions, including on worlds with the old event rows.
             return true;
         case EVENT_CLEAR_SHACKLES:
             m_shackledGuardians = 0;
