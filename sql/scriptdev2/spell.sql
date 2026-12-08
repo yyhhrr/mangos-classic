@@ -256,7 +256,6 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 (29897,'spell_icecrown_guardian_periodic'),
 (30244,'spell_heigan_eruption_damage'),
 (30132,'spell_sapphiron_iceblock'),
-(30134,'spell_despawn_boss_adds'),
 (30228,'spell_despawn_summons_noth'),
 (28091,'spell_despawner_self'),
 (28345,'spell_communique_trigger'),

@@ -21,12 +21,6 @@ SDComment:
 SDCategory: Naxxramas
 EndScriptData */
 
-/*Poison Cloud 26590
-Slime Spray 28157
-Fallout slime 28218
-Mutating Injection 28169
-Enrages 26527*/
-
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
 #include "naxxramas.h"
@@ -34,86 +28,140 @@ Enrages 26527*/
 enum
 {
     SPELL_SLIME_STREAM              = 28137,
-    SPELL_MUTATING_INJECTION        = 28169,
     SPELL_EMBALMING_CLOUD           = 28322,
     SPELL_MUTAGEN_EXPLOSION         = 28206,
     SPELL_POISON_CLOUD              = 28240,
     SPELL_SLIME_SPRAY               = 28157,
-    SPELL_SUMMON_FALLOUT_SLIME      = 28218,
     SPELL_BERSERK                   = 26662,
-
-    SPELL_DESPAWN_SUMMONS           = 30134,            // Spell ID unsure: there are several spells doing the same thing in DBCs within Naxxramas spell IDs range
-                                                        // but it is not always clear which one is for each boss so some are assigned randomly like this one
 };
+
+static constexpr auto InjectionInterval = 13s;
+static constexpr auto FastInjectionInterval = 7s;
+static constexpr auto PoisonCloudInterval = 15s;
+static constexpr uint32 SlimeStreamPullGrace = 5000;
+static constexpr uint32 SlimeStreamInterval = 1500;
 
 enum GrobbulusActions
 {
-    GROBBULUS_SLIME_STREAM,
-    GROBBULUS_CHECK_MELEE,
+    GROBBULUS_ACCELERATE_INJECTION,
+    GROBBULUS_INJECTION,
+    GROBBULUS_POISON_CLOUD,
+    GROBBULUS_SLIME_SPRAY,
+    GROBBULUS_BERSERK,
     GROBBULUS_ACTION_MAX,
 };
 
 struct boss_grobbulusAI : public BossAI
 {
-    boss_grobbulusAI(Creature* creature) : BossAI(creature, GROBBULUS_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_grobbulusAI(Creature* creature) : BossAI(creature, GROBBULUS_ACTION_MAX),
+        m_instance(static_cast<instance_naxxramas*>(creature->GetInstanceData()))
     {
         SetDataType(TYPE_GROBBULUS);
-        AddCombatAction(GROBBULUS_SLIME_STREAM, true);
-        AddCombatAction(GROBBULUS_CHECK_MELEE, 5s);
+        AddTimerlessCombatAction(GROBBULUS_ACCELERATE_INJECTION, true);
+        AddCombatAction(GROBBULUS_INJECTION, InjectionInterval);
+        AddCombatAction(GROBBULUS_POISON_CLOUD, PoisonCloudInterval);
+        AddCombatAction(GROBBULUS_SLIME_SPRAY, 20s, 30s);
+        AddCombatAction(GROBBULUS_BERSERK, 12min);
     }
 
-    ScriptedInstance* m_instance;
-
-    void EnterEvadeMode() override
+    void Reset() override
     {
-        // Clean-up stage
-        DoCastSpellIfCan(nullptr, SPELL_DESPAWN_SUMMONS, CAST_TRIGGERED);
-
-        BossAI::EnterEvadeMode();
+        BossAI::Reset();
+        // Combat actions own these timers even if the world still has the legacy spell list.
+        m_creature->SetSpellList(0);
+        m_pullGrace = SlimeStreamPullGrace;
+        m_slimeStreamTimer = SlimeStreamInterval;
+        m_slimeStreamVictim = ObjectGuid();
     }
 
-    void SpellHitTarget(Unit* target, const SpellEntry* spellInfo) override
+    void Aggro(Unit* who) override
     {
-        // Summon a Fallout Slime for every player hit by Slime Spray
-        if ((spellInfo->Id == SPELL_SLIME_SPRAY) && target->IsPlayer())
-            DoCastSpellIfCan(target, SPELL_SUMMON_FALLOUT_SLIME, CAST_TRIGGERED);
+        BossAI::Aggro(who);
+        m_slimeStreamVictim = who ? who->GetObjectGuid() : ObjectGuid();
     }
 
-    std::chrono::milliseconds GetSubsequentActionTimer(uint32 id)
+    void JustSummoned(Creature* summon) override
     {
-        switch (id)
+        if (m_instance)
+            m_instance->HandleGrobbulusSummon(*summon);
+    }
+
+    void SpellHitTarget(Unit* target, SpellEntry const* spellInfo, SpellMissInfo missInfo) override
+    {
+        if (spellInfo->Id != SPELL_SLIME_SPRAY || missInfo != SPELL_MISS_NONE || !target->IsPlayer())
+            return;
+
+        if (m_instance && m_instance->GetData(TYPE_GROBBULUS) != IN_PROGRESS)
+            return;
+
+        // Use the impact position even when the spray killed the player.
+        m_creature->SummonCreature(NPC_FALLOUT_SLIME, target->GetPositionX(), target->GetPositionY(),
+            target->GetPositionZ(), target->GetOrientation(), TEMPSPAWN_TIMED_OOC_OR_DEAD_DESPAWN, 10 * IN_MILLISECONDS);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        BossAI::UpdateAI(diff);
+        if (!m_creature->IsInCombat() || !m_creature->IsAlive())
+            return;
+
+        m_pullGrace -= std::min(diff, m_pullGrace);
+        Unit* victim = m_creature->GetVictim();
+        ObjectGuid const victimGuid = victim && victim->IsAlive() ? victim->GetObjectGuid() : ObjectGuid();
+        if (!victimGuid || victimGuid != m_slimeStreamVictim || m_creature->CanReachWithMeleeAttack(victim))
         {
-            case GROBBULUS_CHECK_MELEE: return 1s;
-            default: return 0s;
+            m_slimeStreamVictim = victimGuid;
+            m_slimeStreamTimer = SlimeStreamInterval;
+            return;
         }
+
+        m_slimeStreamTimer -= std::min(diff, m_slimeStreamTimer);
+        if (!m_pullGrace && !m_slimeStreamTimer && CanExecuteCombatAction() &&
+            DoCastSpellIfCan(nullptr, SPELL_SLIME_STREAM) == CAST_OK)
+            m_slimeStreamTimer = SlimeStreamInterval;
     }
 
     void ExecuteAction(uint32 action) override
     {
         switch (action)
         {
-            case GROBBULUS_CHECK_MELEE:
-            {
-                if (!m_creature->CanReachWithMeleeAttack(m_creature->GetVictim()))
+            case GROBBULUS_ACCELERATE_INJECTION:
+                if (m_creature->GetHealthPercent() <= 30.0f)
                 {
-                    ResetCombatAction(GROBBULUS_SLIME_STREAM, 5s);
+                    ReduceTimer(GROBBULUS_INJECTION, FastInjectionInterval);
                     DisableCombatAction(action);
-                    break;
                 }
-                ResetCombatAction(action, GetSubsequentActionTimer(action));
                 break;
-            }
-            case GROBBULUS_SLIME_STREAM:
+            case GROBBULUS_INJECTION:
             {
-                if (!m_creature->CanReachWithMeleeAttack(m_creature->GetVictim()))
-                    DoCastSpellIfCan(nullptr, SPELL_SLIME_STREAM, CAST_TRIGGERED);
-
-                ResetCombatAction(GROBBULUS_CHECK_MELEE, GetSubsequentActionTimer(GROBBULUS_CHECK_MELEE));
-                DisableCombatAction(action);
+                Unit* target = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, SPELL_MUTATING_INJECTION,
+                    SELECT_FLAG_PLAYER | SELECT_FLAG_SKIP_TANK | SELECT_FLAG_NOT_AURA | SELECT_FLAG_NOT_IMMUNE);
+                if (target && DoCastSpellIfCan(target, SPELL_MUTATING_INJECTION) == CAST_OK)
+                    ResetCombatAction(action, m_creature->GetHealthPercent() <= 30.0f ? FastInjectionInterval : InjectionInterval);
+                else
+                    ResetCombatAction(action, 1s);
                 break;
             }
+            case GROBBULUS_POISON_CLOUD:
+                if (DoCastSpellIfCan(nullptr, SPELL_POISON_CLOUD) == CAST_OK)
+                    ResetCombatAction(action, PoisonCloudInterval);
+                break;
+            case GROBBULUS_SLIME_SPRAY:
+                if (DoCastSpellIfCan(nullptr, SPELL_SLIME_SPRAY) == CAST_OK)
+                    ResetCombatAction(action, RandomTimer(20s, 30s));
+                break;
+            case GROBBULUS_BERSERK:
+                if (DoCastSpellIfCan(nullptr, SPELL_BERSERK) == CAST_OK)
+                    DisableCombatAction(action);
+                break;
         }
     }
+
+private:
+    instance_naxxramas* const m_instance;
+    uint32 m_pullGrace = SlimeStreamPullGrace;
+    uint32 m_slimeStreamTimer = SlimeStreamInterval;
+    ObjectGuid m_slimeStreamVictim;
 };
 
 // 28169 - Mutating Injection
@@ -121,32 +169,30 @@ struct MutatingInjection : public AuraScript
 {
     void OnApply(Aura* aura, bool apply) const override
     {
-        if (!apply)
+        if (apply)
+            return;
+
+        uint32 explosion;
+        switch (aura->GetRemoveMode())
         {
-            Unit* target = aura->GetTarget();
-            if (!target)
-                return;
-
-            if (aura->GetRemoveMode() == AURA_REMOVE_BY_EXPIRE)
-                // Embalming Cloud
-                target->CastSpell(target, SPELL_EMBALMING_CLOUD, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
-            else // Removed by dispel
-                // Mutagen Explosion
-                target->CastSpell(target, SPELL_MUTAGEN_EXPLOSION, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
-            // Poison Cloud
-            target->CastSpell(target, SPELL_POISON_CLOUD, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
+            case AURA_REMOVE_BY_EXPIRE: explosion = SPELL_EMBALMING_CLOUD; break;
+            case AURA_REMOVE_BY_DISPEL: explosion = SPELL_MUTAGEN_EXPLOSION; break;
+            default: return;
         }
-    }
-};
 
-// 30134 - Despawn Boss Adds
-struct DespawnBossAdds : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
-    {
-        Unit* target = spell->GetUnitTarget();
-        if (target && target->IsCreature())
-            static_cast<Creature*>(target)->ForcedDespawn();
+        Unit* target = aura->GetTarget();
+        Unit* caster = aura->GetCaster();
+        if (!target || !target->IsAlive() || !caster || !caster->IsAlive() ||
+            caster->GetEntry() != NPC_GROBBULUS || !caster->IsInMap(target))
+            return;
+
+        InstanceData* instance = caster->GetInstanceData();
+        if (!instance || instance->GetData(TYPE_GROBBULUS) != IN_PROGRESS)
+            return;
+
+        // The infected player's position is the origin. The triggering aura retains Grobbulus as the original caster.
+        target->CastSpell(target, SPELL_POISON_CLOUD, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
+        target->CastSpell(target, explosion, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
     }
 };
 
@@ -158,5 +204,4 @@ void AddSC_boss_grobbulus()
     newScript->RegisterSelf();
 
     RegisterSpellScript<MutatingInjection>("spell_grobbulus_mutating_injection");
-    RegisterSpellScript<DespawnBossAdds>("spell_despawn_boss_adds");
 }

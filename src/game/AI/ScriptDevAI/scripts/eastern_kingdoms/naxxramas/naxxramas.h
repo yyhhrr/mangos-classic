@@ -80,6 +80,9 @@ enum
     NPC_CORPSE_SCARAB           = 16698,
 
     NPC_ZOMBIE_CHOW             = 16360,
+    NPC_GROBBULUS               = 15931,
+    NPC_FALLOUT_SLIME           = 16290,
+    NPC_GROBBULUS_CLOUD         = 16363,
     NPC_GLUTH                   = 15932,
     NPC_HEIGAN                  = 15936,
     NPC_HEIGAN_PLAGUE_WAVE      = 17293,
@@ -205,6 +208,7 @@ enum
     EVENT_GUARDIAN_SHACKLE      = 10537,
 
     SPELL_DARK_CHANNELING       = 21157,
+    SPELL_MUTATING_INJECTION    = 28169,
     SPELL_CHANNEL_VISUAL        = 29423,                    // Periodically trigger 29422
     SPELL_CLEAR_ALL_SHACKLES    = 29910,                    // Cast by Kel'Thuzad if more than three Guardians of Icecrown are controlled
 
@@ -305,6 +309,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void EngageGothikAdd(Creature& add);
         void StopGothikWaves();
         bool CanContinueGothikSoul(uint64 attempt) const;
+        void HandleGrobbulusSummon(Creature& summon);
 
         // Kel'Thuzad
         void DoTaunt();
@@ -345,9 +350,11 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell);
         void ResetHorsemen();
         void DespawnHorsemenSummons();
+        void CleanUpGrobbulus();
 
         std::map<uint32, uint32> m_deadHorsemen;
         GuidSet m_horsemenSummons;
+        GuidSet m_grobbulusSummons;
 };
 
 #endif

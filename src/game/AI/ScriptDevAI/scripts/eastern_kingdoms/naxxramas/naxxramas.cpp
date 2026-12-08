@@ -136,6 +136,9 @@ void instance_naxxramas::JustDidDialogueStep(int32 entry)
 
 void instance_naxxramas::OnPlayerEnter(Player* player)
 {
+    // A persisted injection can outlive the attempt during a disconnect or restart.
+    player->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
+
     // Function only used to summon Sapphiron in case of server reload
     if (GetData(TYPE_SAPPHIRON) != SPECIAL)
         return;
@@ -149,6 +152,8 @@ void instance_naxxramas::OnPlayerEnter(Player* player)
 
 void instance_naxxramas::OnPlayerLeave(Player* player)
 {
+    player->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
+
     if (Creature* maexxna = GetSingleCreatureFromStorage(NPC_MAEXXNA, true); maexxna && maexxna->AI())
         maexxna->AI()->ReceiveAIEvent(AI_EVENT_CUSTOM_A, player, player, 0);
 }
@@ -595,6 +600,34 @@ void instance_naxxramas::ResetHorsemen()
     m_deadHorsemen.clear();
 }
 
+void instance_naxxramas::HandleGrobbulusSummon(Creature& summon)
+{
+    if (!summon.IsTemporarySummon() ||
+        (summon.GetEntry() != NPC_FALLOUT_SLIME && summon.GetEntry() != NPC_GROBBULUS_CLOUD))
+        return;
+
+    if (GetData(TYPE_GROBBULUS) != IN_PROGRESS)
+    {
+        static_cast<TemporarySpawn&>(summon).UnSummon();
+        return;
+    }
+
+    if (m_grobbulusSummons.insert(summon.GetObjectGuid()).second && summon.GetEntry() == NPC_FALLOUT_SLIME)
+        summon.SetInCombatWithZone();
+}
+
+void instance_naxxramas::CleanUpGrobbulus()
+{
+    for (auto const& reference : instance->GetPlayers())
+        reference.getSource()->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
+
+    GuidSet summons;
+    summons.swap(m_grobbulusSummons);
+    for (ObjectGuid guid : summons)
+        if (Creature* summon = instance->GetCreature(guid); summon && !instance->IsInRemoveList(summon))
+            static_cast<TemporarySpawn*>(summon)->UnSummon();
+}
+
 void instance_naxxramas::SetData(uint32 type, uint32 data)
 {
     switch (type)
@@ -750,7 +783,12 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 SetEncounterDoorState(exit, data == DONE);
             break;
         case TYPE_GROBBULUS:
+            if (m_auiEncounter[type] == data || m_auiEncounter[type] == DONE)
+                return;
+
             m_auiEncounter[type] = data;
+            if (data == FAIL || data == DONE)
+                CleanUpGrobbulus();
             break;
         case TYPE_GLUTH:
             m_auiEncounter[type] = data;
