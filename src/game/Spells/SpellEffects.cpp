@@ -1683,7 +1683,13 @@ void Spell::EffectPowerBurn(SpellEffectIndex eff_idx)
 
     Powers powertype = Powers(m_spellInfo->EffectMiscValue[eff_idx]);
 
-    if (!unitTarget || !unitTarget->IsAlive() || unitTarget->GetPowerType() != powertype)
+    if (!unitTarget || !unitTarget->IsAlive())
+        return;
+
+    bool const isDisruptingShout = m_spellInfo->Id == 29107;
+    // Disrupting Shout also burns the mana pool of druids in non-mana forms.
+    if (unitTarget->GetPowerType() != powertype &&
+        (!isDisruptingShout || !unitTarget->IsPlayer() || unitTarget->getClass() != CLASS_DRUID))
         return;
 
     if (damage < 0)
@@ -1692,6 +1698,8 @@ void Spell::EffectPowerBurn(SpellEffectIndex eff_idx)
     int32 curPower = int32(unitTarget->GetPower(powertype));
 
     int32 new_damage = (curPower < damage) ? curPower : damage;
+    if (isDisruptingShout && !new_damage)
+        return;
 
     unitTarget->ModifyPower(powertype, -new_damage);
     float multiplier = m_spellInfo->EffectMultipleValue[eff_idx];

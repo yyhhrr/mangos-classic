@@ -7,6 +7,7 @@ PRIMARY KEY(Id)
 
 -- Classic
 INSERT INTO spell_scripts(Id, ScriptName) VALUES
+(605,'spell_razuvious_mind_control'),
 (720,'spell_entangle_fankriss'),
 (731,'spell_entangle_fankriss'),
 (785,'spell_true_fulfillment'),
@@ -19,6 +20,8 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 (4072,'spell_effect_summon_no_follow_movement'),
 (4100,'spell_effect_summon_no_follow_movement'),
 (10837,'spell_effect_summon_no_follow_movement'),
+(10911,'spell_razuvious_mind_control'),
+(10912,'spell_razuvious_mind_control'),
 (11802,'spell_effect_summon_no_follow_movement'),
 (15125,'spell_effect_summon_no_follow_movement'),
 (21688,'spell_effect_summon_no_follow_movement'),

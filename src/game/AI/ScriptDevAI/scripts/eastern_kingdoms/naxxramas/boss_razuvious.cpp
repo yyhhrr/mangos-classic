@@ -16,8 +16,6 @@
 
 /* ScriptData
 SDName: Boss_Razuvious
-SD%Complete: 95%
-SDComment: TODO: Deathknight Understudy are supposed to gain Mind Exhaustion debuff when released from player Mind Control
 SDCategory: Naxxramas
 EndScriptData */
 
@@ -37,13 +35,11 @@ enum
     SAY_UNDERSTUDY_TAUNT_3   = 13073,
     SAY_UNDERSTUDY_TAUNT_4   = 13074,
     SAY_DEATH                = 13079,
-    EMOTE_TRIUMPHANT_SHOOT   = 13082,
 
-    SPELL_UNBALANCING_STRIKE = 26613,
-    SPELL_DISRUPTING_SHOUT   = 29107,
+    SPELL_MIND_EXHAUSTION    = 29051,
+    SPELL_TAUNT              = 29060,
+    SPELL_SHIELD_WALL        = 29061,
     SPELL_HOPELESS           = 29125,
-
-    SPELL_TAUNT              = 29060        // Used by Deathknight Understudy
 };
 
 static const float resetZ = 285.0f;         // Above this altitude, Razuvious is outside his combat area (in the stairs) and should reset (leashing)
@@ -55,7 +51,8 @@ enum RazuviousActions
 
 struct boss_razuviousAI : public BossAI
 {
-    boss_razuviousAI(Creature* creature) : BossAI(creature, RAZUVIOUS_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData())), m_oneHit(false)
+    boss_razuviousAI(Creature* creature) : BossAI(creature, RAZUVIOUS_ACTION_MAX),
+        m_instance(static_cast<instance_naxxramas*>(creature->GetInstanceData()))
     {
         m_creature->GetCombatManager().SetLeashingCheck([&](Unit*, float, float, float z) { return z > resetZ; });
         SetDataType(TYPE_RAZUVIOUS);
@@ -64,8 +61,13 @@ struct boss_razuviousAI : public BossAI
         AddOnDeathText(SAY_DEATH);
     }
 
-    ScriptedInstance* m_instance;
-    bool m_oneHit;
+    void Aggro(Unit* who) override
+    {
+        // The arena and the far end of the stables occupy different map grids.
+        // Load the latter before the boss's creature links process the pull.
+        m_creature->GetMap()->LoadGrid(2870.f, -3275.f);
+        BossAI::Aggro(who);
+    }
 
     void SpellHit(Unit* /*caster*/, const SpellEntry* spellInfo) override
     {
@@ -82,29 +84,61 @@ struct boss_razuviousAI : public BossAI
         }
     }
 
-    void SpellHitTarget(Unit* target, const SpellEntry* spellInfo) override
+    void EnterEvadeMode() override
     {
-        // This emote happens only when Disrupting Shout hit a target with mana
-        if (spellInfo->Id == SPELL_DISRUPTING_SHOUT && target->IsPlayer())
+        if (IsReturningHome())
+            return;
+
+        if (m_instance)
         {
-            if (target->GetPowerType() == POWER_MANA && !m_oneHit)
+            for (ObjectGuid guid : m_instance->GetRazuviousUnderstudies())
             {
-                DoBroadcastText(EMOTE_TRIUMPHANT_SHOOT, m_creature);
-                m_oneHit = true;
+                if (Creature* understudy = m_creature->GetMap()->GetCreature(guid))
+                {
+                    understudy->BreakCharmIncoming();
+                    understudy->RemoveAurasDueToSpell(SPELL_MIND_EXHAUSTION);
+                    understudy->RemoveAurasDueToSpell(SPELL_SHIELD_WALL);
+                    understudy->RemoveSpellCooldown(SPELL_TAUNT);
+                    understudy->RemoveSpellCooldown(SPELL_SHIELD_WALL);
+                }
             }
         }
+
+        BossAI::EnterEvadeMode();
     }
 
-    void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
+    void JustDied(Unit* killer) override
     {
-        if (spellInfo->Id == SPELL_DISRUPTING_SHOUT)
-            m_oneHit = false;
+        BossAI::JustDied(killer);
+
+        if (m_instance)
+            for (ObjectGuid guid : m_instance->GetRazuviousUnderstudies())
+                if (Creature* understudy = m_creature->GetMap()->GetCreature(guid); understudy && understudy->IsAlive())
+                    understudy->CastSpell(understudy, SPELL_HOPELESS, TRIGGERED_OLD_TRIGGERED);
     }
 
-    void JustDied(Unit* /*killer*/) override
+private:
+    instance_naxxramas* m_instance;
+};
+
+struct RazuviousMindControl : public AuraScript
+{
+    void OnAfterApply(Aura* aura, bool apply) const override
     {
-        BossAI::JustDied();
-        DoCastSpellIfCan(nullptr, SPELL_HOPELESS, CAST_TRIGGERED);
+        // After application the charm handler has installed the player as the charmer.
+        if (apply && aura->GetEffIndex() == EFFECT_INDEX_0 && aura->GetTarget()->GetEntry() == NPC_DEATHKNIGHT_UNDERSTUDY &&
+            aura->GetCasterGuid().IsPlayer() && aura->GetTarget()->HasCharmer(aura->GetCasterGuid()))
+            aura->SetScriptValue(1);
+    }
+
+    void OnApply(Aura* aura, bool apply) const override
+    {
+        if (apply || !aura->GetScriptValue() || aura->GetRemoveMode() == AURA_REMOVE_BY_DELETE)
+            return;
+
+        Unit* target = aura->GetTarget();
+        if (target->IsAlive() && !target->HasCharmer())
+            target->CastSpell(target, SPELL_MIND_EXHAUSTION, TRIGGERED_OLD_TRIGGERED);
     }
 };
 
@@ -114,4 +148,6 @@ void AddSC_boss_razuvious()
     newScript->Name = "boss_razuvious";
     newScript->GetAI = &GetNewAIInstance<boss_razuviousAI>;
     newScript->RegisterSelf();
+
+    RegisterSpellScript<RazuviousMindControl>("spell_razuvious_mind_control");
 }

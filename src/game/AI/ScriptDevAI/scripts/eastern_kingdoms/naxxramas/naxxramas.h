@@ -106,6 +106,8 @@ enum
     NPC_MR_BIGGLESWORTH         = 16998,
     NPC_LIVING_POISON           = 16027,
 
+    NPC_DEATHKNIGHT_UNDERSTUDY  = 16803,
+
     // Gothik
     NPC_GOTHIK                  = 16060,
     NPC_SUB_BOSS_TRIGGER        = 16137,                    // summon locations
@@ -142,7 +144,7 @@ enum
     GO_PLAG_LOAT_DOOR           = 181241,                   // encounter door
 
     // Military Quarter
-    GO_MILI_GOTH_ENTRY_GATE     = 181124,                   // used while encounter is in progress
+    GO_MILI_GOTH_ENTRY_GATE     = 181124,                   // opens after Razuvious and closes during Gothik
     GO_MILI_GOTH_EXIT_GATE      = 181125,                   // exit, open at boss dead
     GO_MILI_GOTH_COMBAT_GATE    = 181170,                   // used while encounter is in progress
     GO_MILI_HORSEMEN_DOOR       = 181119,                   // encounter door
@@ -268,6 +270,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
 
         bool IsEncounterInProgress() const override;
         bool CanSpawnCreatureGroup(uint32 groupId) const override;
+        GuidSet const& GetRazuviousUnderstudies() const { return m_razuviousUnderstudies; }
 
         void OnPlayerEnter(Player* player) override;
         void OnPlayerLeave(Player* player) override;
@@ -310,6 +313,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         GuidList m_zombieChowList;
         GuidList m_faerlinaFollowersList;
         GuidSet m_faerlinaWorshippers;
+        GuidSet m_razuviousUnderstudies;
         GuidList m_unrelentingSideList;
         GuidList m_spectralSideList;
         GuidList m_icrecrownGuardianList;
