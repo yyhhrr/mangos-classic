@@ -244,6 +244,12 @@ static void SetMaexxnaEntranceState(GameObject* door, uint32 faerlina, uint32 ma
     door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
 }
 
+static void SetNothDoorState(GameObject* door, bool open)
+{
+    door->SetGoState(open ? GO_STATE_ACTIVE : GO_STATE_READY);
+    door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
@@ -268,11 +274,13 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 
         // Plague Quarter
         case GO_PLAG_NOTH_ENTRY_DOOR:
+            SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] != IN_PROGRESS);
             break;
         case GO_PLAG_NOTH_EXIT_DOOR:
+            SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE);
+            break;
         case GO_PLAG_HEIG_ENTRY_DOOR:
-            if (m_auiEncounter[TYPE_NOTH] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE && m_auiEncounter[TYPE_HEIGAN] != IN_PROGRESS);
             break;
         case GO_PLAG_HEIG_EXIT_HALLWAY:
             if (m_auiEncounter[TYPE_HEIGAN] == DONE)
@@ -504,12 +512,13 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
         }
         case TYPE_NOTH:
             m_auiEncounter[type] = data;
-            DoUseDoorOrButton(GO_PLAG_NOTH_ENTRY_DOOR);
-            if (data == DONE)
-            {
-                DoUseDoorOrButton(GO_PLAG_NOTH_EXIT_DOOR);
-                DoUseDoorOrButton(GO_PLAG_HEIG_ENTRY_DOOR);
-            }
+            if (GameObject* entrance = GetSingleGameObjectFromStorage(GO_PLAG_NOTH_ENTRY_DOOR))
+                SetNothDoorState(entrance, data != IN_PROGRESS);
+            if (GameObject* exit = GetSingleGameObjectFromStorage(GO_PLAG_NOTH_EXIT_DOOR))
+                SetNothDoorState(exit, data == DONE);
+            if (m_auiEncounter[TYPE_HEIGAN] != IN_PROGRESS)
+                if (GameObject* heiganEntrance = GetSingleGameObjectFromStorage(GO_PLAG_HEIG_ENTRY_DOOR))
+                    SetNothDoorState(heiganEntrance, data == DONE);
             break;
         case TYPE_HEIGAN:
             m_auiEncounter[type] = data;

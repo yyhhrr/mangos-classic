@@ -23,6 +23,7 @@ EndScriptData */
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
 #include "naxxramas.h"
 
 enum
@@ -44,15 +45,11 @@ enum
     SPELL_BLINK_4                       = 29211,
 
     SPELL_CRIPPLE                       = 29212,
-    SPELL_CURSE_PLAGUEBRINGER           = 29213,
-
     SPELL_IMMUNE_ALL                    = 29230,            // Cast during balcony phase to make Noth unattackable
 
     SPELL_SUMMON_WARRIOR_1              = 29247,            // Summon NPC 16984 (Plagued Warrior)
     SPELL_SUMMON_WARRIOR_2              = 29248,
     SPELL_SUMMON_WARRIOR_3              = 29249,
-
-    SPELL_SUMMON_WARRIOR_THREE          = 29237,
 
     // SW corner
     SPELL_SUMMON_CHAMP01                = 29217,            // Summon NPC 16983 (Plagued Champion)
@@ -87,19 +84,23 @@ enum
     // NE Corner
     SPELL_SUMMON_CONSTR02               = 29240,
 
-    SPELL_DESPAWN_SUMMONS               = 30228,            // Spell ID unsure: there are several spells doing the same thing in DBCs within Naxxramas spell IDs range
-                                                            // but it is not always clear which one is for each boss so some are assigned randomly like this one
+    NPC_NOTH                            = 15954,
+    NPC_PLAGUED_GUARDIAN                = 16981,
+    NPC_PLAGUED_CONSTRUCT               = 16982,
+    NPC_PLAGUED_CHAMPION                = 16983,
     NPC_PLAGUED_WARRIOR                 = 16984,
-
-    PHASE_GROUND                        = 0,
-    PHASE_BALCONY                       = 1,
-
-    PHASE_SKELETON_1                    = 1,
-    PHASE_SKELETON_2                    = 2,
-    PHASE_SKELETON_3                    = 3
 };
 
-static uint32 const spellBlinkList[4] = { SPELL_BLINK_1, SPELL_BLINK_2, SPELL_BLINK_3, SPELL_BLINK_4 };
+enum NothPhase
+{
+    PHASE_GROUND,
+    PHASE_TELEPORTING,
+    PHASE_BALCONY,
+};
+
+static constexpr uint32 balconyTimeouts[] = { 70000, 97000, 120000 };
+static constexpr uint32 balconyWaveIntervals[] = { 30000, 45000, 60000 };
+static constexpr uint32 groundDurations[] = { 110000, 180000 };
 
 static uint32 const spellSummonPlaguedChampionSWList[2] = { SPELL_SUMMON_CHAMP01, SPELL_SUMMON_CHAMP02 };
 static uint32 const spellSummonPlaguedChampionNWList[2] = { SPELL_SUMMON_CHAMP03, SPELL_SUMMON_CHAMP04 };
@@ -111,15 +112,15 @@ static uint32 const spellSummonPlaguedGuardianSWList[2] = { SPELL_SUMMON_GUARD03
 
 enum NothActions
 {
-    NOTH_SUMMON,
     NOTH_PHASE_BALCONY,
     NOTH_PHASE_GROUND,
+    NOTH_SUMMON,
     NOTH_ACTION_MAX,
 };
 
 struct boss_nothAI : public BossAI
 {
-    boss_nothAI(Creature* creature) : BossAI(creature, NOTH_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_nothAI(Creature* creature) : BossAI(creature, NOTH_ACTION_MAX)
     {
         SetDataType(TYPE_NOTH);
         AddOnKillText(SAY_SLAY1, SAY_SLAY1);
@@ -129,94 +130,98 @@ struct boss_nothAI : public BossAI
         AddCombatAction(NOTH_PHASE_GROUND, true);
     }
 
-    ScriptedInstance* m_instance;
-
-    uint8 m_phase;
-    uint8 m_phaseSub;
-    uint8 m_subWavesCount;        // On balcony phase, counts if this is the first or the second wave. Used to make Noth returns early
-    uint8 m_wavesNpcsCount;       // Counter for NPCs per waves during balcony phase
-
     void Reset() override
     {
+        ResetEncounter();
         BossAI::Reset();
-
-        m_phase = PHASE_GROUND;
-        m_phaseSub = PHASE_GROUND;
-        m_wavesNpcsCount = 0;
-        m_subWavesCount = 0;
-
-        SetMeleeEnabled(true);
-        SetCombatMovement(true);
     }
 
     void JustSummoned(Creature* summoned) override
     {
+        switch (summoned->GetEntry())
+        {
+            case NPC_PLAGUED_GUARDIAN:
+            case NPC_PLAGUED_CONSTRUCT:
+            case NPC_PLAGUED_CHAMPION:
+            case NPC_PLAGUED_WARRIOR:
+                break;
+            default:
+                return;
+        }
+
+        ObjectGuid const guid = summoned->GetObjectGuid();
+        if (!m_summons.insert(guid).second)
+            return;
+
+        if (m_phase == PHASE_BALCONY && summoned->GetEntry() != NPC_PLAGUED_WARRIOR)
+            m_balconySummons.insert(guid);
         summoned->SetInCombatWithZone();
     }
 
     void SummonedCreatureJustDied(Creature* summoned) override
     {
-        summoned->ForcedDespawn(2000);
-
-        // Count how many wave NPCs are killed: if all of them and this was the second wave, Noth returns early
-        if (summoned->GetEntry() != NPC_PLAGUED_WARRIOR)
-        {
-            --m_wavesNpcsCount;
-            if (m_wavesNpcsCount == 0 && m_subWavesCount == 2)
-                ResetCombatAction(NOTH_PHASE_GROUND, 100u);
-        }
+        ObjectGuid const guid = summoned->GetObjectGuid();
+        if (m_summons.count(guid))
+            summoned->ForcedDespawn(2000);
+        if (m_balconySummons.erase(guid))
+            CheckBalconyCleared();
     }
 
     void SummonedJustReachedHome(Creature* summoned) override
     {
-        summoned->ForcedDespawn();
+        if (m_summons.count(summoned->GetObjectGuid()))
+            DespawnSummon(summoned);
+    }
+
+    void SummonedCreatureDespawn(Creature* summoned) override
+    {
+        ObjectGuid const guid = summoned->GetObjectGuid();
+        m_summons.erase(guid);
+        if (m_balconySummons.erase(guid))
+            CheckBalconyCleared();
     }
 
     void EnterEvadeMode() override
     {
-        DoCastSpellIfCan(nullptr, SPELL_DESPAWN_SUMMONS, CAST_TRIGGERED);
+        if (IsReturningHome())
+            return;
+
+        ResetEncounter();
         BossAI::EnterEvadeMode();
     }
 
-    void DoSummonPlaguedChampions(bool isThirdWave)
+    void JustDied(Unit* killer) override
     {
-        // Four Plagued Champions are to be summoned, one in each of the three corners and the fourth randomly along the western wall
-        // On the third wave, we use specific spell to also summon a Plagued Construct in West part and North-East corner
-        if (DoCastSpellIfCan(nullptr, spellSummonPlaguedChampionSWList[urand(0, 1)], CAST_TRIGGERED) == CAST_OK)
-            ++m_wavesNpcsCount;           // We count the addition of a new NPC on each spell cast because JustSummoned() can possibly be called more than once per summoned NPC, making the count there incorrect
-        if (DoCastSpellIfCan(nullptr, spellSummonPlaguedChampionNWList[urand(0, 1)], CAST_TRIGGERED) == CAST_OK)
-            ++m_wavesNpcsCount;
-        if (DoCastSpellIfCan(nullptr, (isThirdWave ? SPELL_SUMMON_CONSTR02 : spellSummonPlaguedChampionNEList[urand(0, 1)]), CAST_TRIGGERED) == CAST_OK)
-            (isThirdWave ? m_wavesNpcsCount += 2 : ++m_wavesNpcsCount);
-        if (DoCastSpellIfCan(nullptr, (isThirdWave ? SPELL_SUMMON_CONSTR01 : spellSummonPlaguedChampionWestList[urand(0, 3)]), CAST_TRIGGERED) == CAST_OK)
-            (isThirdWave ? m_wavesNpcsCount += 2 : ++m_wavesNpcsCount);
+        m_balconySummons.clear();
+        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_SKELETONS);
+        BossAI::JustDied(killer);
     }
 
-    void DoSummonPlaguedGuardians()
+    void DamageTaken(Unit* /*dealer*/, uint32& damage, DamageEffectType /*damageType*/, SpellEntry const* /*spellInfo*/) override
     {
-        // Two Plagued Guardians are to be summoned, one in the south-west corner and one in one of the two other corners
-        if (DoCastSpellIfCan(nullptr, spellSummonPlaguedGuardianNENWList[urand(0, 1)], CAST_TRIGGERED) == CAST_OK)
-            ++m_wavesNpcsCount;
-        if (DoCastSpellIfCan(nullptr, spellSummonPlaguedGuardianSWList[urand(0, 1)], CAST_TRIGGERED) == CAST_OK)
-            ++m_wavesNpcsCount;
-    }
-
-    void SpellHit(Unit* caster, const SpellEntry* spellInfo) override
-    {
-        if (caster == m_creature && spellInfo->Effect[EFFECT_INDEX_0] == SPELL_EFFECT_LEAP)
-            DoCastSpellIfCan(nullptr, SPELL_CRIPPLE);
+        if (m_phase == PHASE_BALCONY)
+            damage = 0;
+        else if (m_phase == PHASE_TELEPORTING)
+        {
+            // A lethal hit during the teleport can leave the encounter door locked.
+            if (uint32 const health = m_creature->GetHealth(); health && damage >= health)
+                damage = health - 1;
+        }
     }
 
     void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
     {
-        if (spellInfo->Id == SPELL_SUMMON_SKELETONS)
-            DoBroadcastText(SAY_SUMMON, m_creature);
-        static std::set<uint32> const spellBlinkSet =
+        switch (spellInfo->Id)
         {
-            SPELL_BLINK_1, SPELL_BLINK_2, SPELL_BLINK_3, SPELL_BLINK_4
-        };
-        if (spellBlinkSet.find(spellInfo->Id) != spellBlinkSet.end())
-            DoResetThreat();
+            case SPELL_BLINK_1:
+            case SPELL_BLINK_2:
+            case SPELL_BLINK_3:
+            case SPELL_BLINK_4:
+                DoResetThreat();
+                break;
+            default:
+                break;
+        }
     }
 
     void ExecuteAction(uint32 action) override
@@ -224,97 +229,158 @@ struct boss_nothAI : public BossAI
         switch (action)
         {
             case NOTH_PHASE_BALCONY:
-            {
-                if (DoCastSpellIfCan(nullptr, SPELL_TELEPORT) == CAST_OK)
-                {
-                    static const std::vector<uint32> GROUND_PHASE_ACTIONS = { NOTH_PHASE_BALCONY };
-                    for (uint32 action : GROUND_PHASE_ACTIONS)
-                        DisableCombatAction(action);
-
-                    SetAIImmobilizedState(true);
-                    DoCastSpellIfCan(nullptr, SPELL_IMMUNE_ALL, CAST_TRIGGERED); // Prevent players from damaging Noth when he is on the balcony
-                    m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE | UNIT_FLAG_IMMUNE_TO_PLAYER);
-                    SetMeleeEnabled(false);
-                    StopTargeting(true);
-                    m_creature->SetTarget(nullptr);
-
-                    ++m_phaseSub;
-                    switch (m_phaseSub)
-                    {
-                        case PHASE_SKELETON_1: ResetCombatAction(NOTH_PHASE_GROUND, 70u * IN_MILLISECONDS);  break;
-                        case PHASE_SKELETON_2: ResetCombatAction(NOTH_PHASE_GROUND, 97u * IN_MILLISECONDS);  break;
-                        case PHASE_SKELETON_3: ResetCombatAction(NOTH_PHASE_GROUND, 120u * IN_MILLISECONDS); break;
-                    }
-                    m_phase = PHASE_BALCONY;
-
-                    ResetCombatAction(NOTH_SUMMON, 10u * IN_MILLISECONDS); // Summon first wave 10 seconds after teleport
-
-                    DisableCombatAction(action);
-                }
-                return;
-            }
-            case NOTH_PHASE_GROUND:
-            {
-                if (DoCastSpellIfCan(nullptr, SPELL_TELEPORT_RETURN) == CAST_OK)
-                {
-                    SetAIImmobilizedState(false);
-                    m_creature->RemoveAurasDueToSpell(SPELL_IMMUNE_ALL);
-                    m_creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE | UNIT_FLAG_IMMUNE_TO_PLAYER);
-                    ResetCombatAction(NOTH_SUMMON, 5u * IN_MILLISECONDS); // 5 seconds before summoning Plagued Warriors again
-                    SetMeleeEnabled(true);
-                    HandleTargetRestoration();
-                    m_subWavesCount = 0;
-                    switch (m_phaseSub)
-                    {
-                        case PHASE_SKELETON_1: ResetTimer(NOTH_PHASE_GROUND, 110u * IN_MILLISECONDS); break;
-                        case PHASE_SKELETON_2: ResetTimer(NOTH_PHASE_GROUND, 180u * IN_MILLISECONDS); break;
-                        case PHASE_SKELETON_3: DisableTimer(NOTH_PHASE_GROUND); break;
-                    }
-                    m_phase = PHASE_GROUND;
-                    DisableCombatAction(action);
-                    AddInitialCooldowns();
-                }
-                return;
-            }
-            case NOTH_SUMMON:
-            {
-                if (m_phase == PHASE_GROUND)
-                {
-                    if (DoCastSpellIfCan(nullptr, SPELL_SUMMON_SKELETONS) == CAST_OK)
-                        ResetCombatAction(action, 30 * IN_MILLISECONDS);                    
-                }
-                else
-                {
-                    switch (m_phaseSub)
-                    {
-                        case PHASE_SKELETON_1:
-                        {
-                            DoSummonPlaguedChampions(false);
-                            ResetCombatAction(action, 30 * IN_MILLISECONDS);
-                            break;
-                        }
-                        case PHASE_SKELETON_2:
-                        {
-                            DoSummonPlaguedChampions(false);
-                            DoSummonPlaguedGuardians();
-                            ResetCombatAction(action, 45 * IN_MILLISECONDS);
-                            break;
-                        }
-                        case PHASE_SKELETON_3:
-                        {
-                            DoSummonPlaguedChampions(true); // Set parameter to true because we need to indicate this is the third wave and Plagued Construct need to be also summoned
-                            DoSummonPlaguedGuardians();
-                            ResetCombatAction(action, 60 * IN_MILLISECONDS);
-                            break;
-                        }
-                    }
-                    ++m_subWavesCount; // Keep track of which wave we currently are
-                }
+                StartBalcony();
                 break;
-            }
+            case NOTH_PHASE_GROUND:
+                ReturnToGround();
+                break;
+            case NOTH_SUMMON:
+                SummonWave();
+                break;
             default:
                 break;
         }
+    }
+
+private:
+    NothPhase m_phase = PHASE_GROUND;
+    uint8 m_balcony = 0;
+    uint8 m_waves = 0;
+    GuidSet m_summons;
+    GuidSet m_balconySummons;
+
+    void StartBalcony()
+    {
+        m_phase = PHASE_TELEPORTING;
+        if (DoCastSpellIfCan(nullptr, SPELL_TELEPORT) != CAST_OK)
+        {
+            m_phase = PHASE_GROUND;
+            return;
+        }
+
+        m_phase = PHASE_BALCONY;
+        m_waves = 0;
+        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_SKELETONS);
+        m_creature->SetSpellList(0);
+        m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE | UNIT_FLAG_IMMUNE_TO_PLAYER);
+        SetAIImmobilizedState(true, true);
+        SetCombatMovement(false);
+        SetMeleeEnabled(false);
+        StopTargeting(true);
+        m_creature->SetTarget(nullptr);
+        DoCastSpellIfCan(nullptr, SPELL_IMMUNE_ALL, CAST_TRIGGERED);
+
+        DisableCombatAction(NOTH_PHASE_BALCONY);
+        ResetCombatAction(NOTH_PHASE_GROUND, balconyTimeouts[m_balcony]);
+        ResetCombatAction(NOTH_SUMMON, 10s);
+    }
+
+    void ReturnToGround()
+    {
+        if (DoCastSpellIfCan(nullptr, SPELL_TELEPORT_RETURN) != CAST_OK)
+            return;
+
+        RestoreGroundState(true);
+        m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
+        m_balconySummons.clear();
+        DisableCombatAction(NOTH_PHASE_GROUND);
+        ResetCombatAction(NOTH_SUMMON, 5s);
+        if (m_balcony < std::size(groundDurations))
+            ResetCombatAction(NOTH_PHASE_BALCONY, groundDurations[m_balcony]);
+        ++m_balcony;
+    }
+
+    void RestoreGroundState(bool resumeChase = false)
+    {
+        m_phase = PHASE_GROUND;
+        m_creature->RemoveAurasDueToSpell(SPELL_IMMUNE_ALL);
+        m_creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_UNINTERACTIBLE | UNIT_FLAG_IMMUNE_TO_PLAYER);
+        SetAIImmobilizedState(false, true);
+        SetCombatMovement(true, resumeChase);
+        SetMeleeEnabled(true);
+        StopTargeting(false);
+        HandleTargetRestoration();
+    }
+
+    void ResetEncounter()
+    {
+        m_creature->RemoveAurasDueToSpell(SPELL_SUMMON_SKELETONS);
+        if (m_phase == PHASE_BALCONY && DoCastSpellIfCan(nullptr, SPELL_TELEPORT_RETURN, CAST_TRIGGERED) != CAST_OK)
+        {
+            float x, y, z, orientation;
+            m_creature->GetRespawnCoord(x, y, z, &orientation);
+            m_creature->NearTeleportTo(x, y, z, orientation, true);
+        }
+        RestoreGroundState();
+        m_balcony = 0;
+        m_waves = 0;
+        m_balconySummons.clear();
+
+        GuidSet summons;
+        summons.swap(m_summons);
+        for (ObjectGuid guid : summons)
+            if (Creature* summoned = m_creature->GetMap()->GetCreature(guid))
+                DespawnSummon(summoned);
+    }
+
+    void DespawnSummon(Creature* summoned)
+    {
+        if (summoned->IsTemporarySummon() && !summoned->GetMap()->IsInRemoveList(summoned))
+            static_cast<TemporarySpawn*>(summoned)->UnSummon();
+    }
+
+    void CheckBalconyCleared()
+    {
+        if (m_phase == PHASE_BALCONY && m_waves == 2 && m_balconySummons.empty())
+            ReduceTimer(NOTH_PHASE_GROUND, 100u);
+    }
+
+    void SummonWave()
+    {
+        if (m_phase == PHASE_GROUND)
+        {
+            if (DoCastSpellIfCan(nullptr, SPELL_SUMMON_SKELETONS) == CAST_OK)
+            {
+                DoBroadcastText(SAY_SUMMON, m_creature);
+                ResetCombatAction(NOTH_SUMMON, 30s);
+            }
+            return;
+        }
+
+        DoSummonPlaguedChampions(m_balcony == 2);
+        if (m_balcony > 0)
+            DoSummonPlaguedGuardians();
+
+        if (++m_waves == 2)
+            DisableCombatAction(NOTH_SUMMON);
+        else
+            ResetCombatAction(NOTH_SUMMON, balconyWaveIntervals[m_balcony]);
+        CheckBalconyCleared();
+    }
+
+    void DoSummonPlaguedChampions(bool includeConstructs)
+    {
+        DoCastSpellIfCan(nullptr, spellSummonPlaguedChampionSWList[urand(0, 1)], CAST_TRIGGERED);
+        DoCastSpellIfCan(nullptr, spellSummonPlaguedChampionNWList[urand(0, 1)], CAST_TRIGGERED);
+        DoCastSpellIfCan(nullptr, includeConstructs ? SPELL_SUMMON_CONSTR02 : spellSummonPlaguedChampionNEList[urand(0, 1)], CAST_TRIGGERED);
+        DoCastSpellIfCan(nullptr, includeConstructs ? SPELL_SUMMON_CONSTR01 : spellSummonPlaguedChampionWestList[urand(0, 3)], CAST_TRIGGERED);
+    }
+
+    void DoSummonPlaguedGuardians()
+    {
+        DoCastSpellIfCan(nullptr, spellSummonPlaguedGuardianNENWList[urand(0, 1)], CAST_TRIGGERED);
+        DoCastSpellIfCan(nullptr, spellSummonPlaguedGuardianSWList[urand(0, 1)], CAST_TRIGGERED);
+    }
+};
+
+// 29208 - 29211
+struct BlinkNoth : public SpellScript
+{
+    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
+    {
+        Unit* caster = spell->GetCaster();
+        if (effIdx == EFFECT_INDEX_0 && caster && caster->GetEntry() == NPC_NOTH && spell->GetUnitTarget() == caster)
+            caster->CastSpell(nullptr, SPELL_CRIPPLE, TRIGGERED_OLD_TRIGGERED);
     }
 };
 
@@ -325,6 +391,9 @@ struct SummonSkeletonsNoth : public AuraScript
     {
         data.spellInfo = nullptr; // disable normal triggering
         Unit* noth = aura->GetTarget();
+        if (!noth->IsAlive() || !noth->IsInCombat())
+            return;
+
         for (const uint32 spell : { SPELL_SUMMON_WARRIOR_1, SPELL_SUMMON_WARRIOR_2, SPELL_SUMMON_WARRIOR_3 })
             noth->CastSpell(nullptr, spell, TRIGGERED_OLD_TRIGGERED);
     }
@@ -348,6 +417,7 @@ void AddSC_boss_noth()
     newScript->GetAI = &GetNewAIInstance<boss_nothAI>;
     newScript->RegisterSelf();
 
+    RegisterSpellScript<BlinkNoth>("spell_blink_noth");
     RegisterSpellScript<SummonSkeletonsNoth>("spell_summon_skeletons_noth");
     RegisterSpellScript<DespawnSummonsNoth>("spell_despawn_summons_noth");
 }
