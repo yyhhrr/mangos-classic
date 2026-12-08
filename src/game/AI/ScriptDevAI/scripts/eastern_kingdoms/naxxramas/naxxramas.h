@@ -267,6 +267,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void Initialize() override;
 
         bool IsEncounterInProgress() const override;
+        bool CanSpawnCreatureGroup(uint32 groupId) const override;
 
         void OnPlayerEnter(Player* player) override;
         void OnPlayerLeave(Player* player) override;

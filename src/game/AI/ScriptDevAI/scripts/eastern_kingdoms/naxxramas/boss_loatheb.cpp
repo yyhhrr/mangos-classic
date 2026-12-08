@@ -25,16 +25,14 @@ EndScriptData
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
 #include "naxxramas.h"
 
 enum
 {
-    SPELL_CORRUPTED_MIND    = 29201,            // this triggers the following spells on targets (based on class): 29185, 29194, 29196, 29198
-    SPELL_POISON_AURA       = 29865,
-    SPELL_INEVITABLE_DOOM   = 29204,
-    SPELL_SUMMON_SPORE      = 29234,
-    SPELL_REMOVE_CURSE      = 30281,
+    SPELL_FUNGAL_BLOOM      = 29232,
 
+    NPC_LOATHEB             = 16011,
     NPC_SPORE               = 16286,
 
     SPELLSET_LOATHEB        = 1601101,
@@ -49,18 +47,35 @@ enum LoathebActions
 
 struct boss_loathebAI : public BossAI
 {
-    boss_loathebAI(Creature* creature) : BossAI(creature, LOATHEB_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_loathebAI(Creature* creature) : BossAI(creature, LOATHEB_ACTION_MAX)
     {
         SetDataType(TYPE_LOATHEB);
         AddCombatAction(LOATHEB_SOFT_ENRAGE, 5min);
     }
 
-    ScriptedInstance* m_instance;
-
     void Reset() override
     {
+        ClearSpores();
+        ClearFungalBloom();
         BossAI::Reset();
         m_creature->SetSpellList(SPELLSET_LOATHEB);
+    }
+
+    void EnterEvadeMode() override
+    {
+        if (IsReturningHome())
+            return;
+
+        ClearSpores();
+        ClearFungalBloom();
+        BossAI::EnterEvadeMode();
+    }
+
+    void JustDied(Unit* killer) override
+    {
+        ClearSpores();
+        m_bloomRecipients.clear();
+        BossAI::JustDied(killer);
     }
 
     void JustSummoned(Creature* summoned) override
@@ -68,7 +83,23 @@ struct boss_loathebAI : public BossAI
         if (summoned->GetEntry() != NPC_SPORE)
             return;
 
-        summoned->AI()->AttackStart(m_creature);
+        if (!m_spores.insert(summoned->GetObjectGuid()).second)
+            return;
+
+        if (UnitAI* ai = summoned->AI())
+            ai->SetReactState(REACT_PASSIVE);
+        summoned->GetMotionMaster()->MoveFollow(m_creature, CONTACT_DISTANCE, 0.f);
+    }
+
+    void SummonedCreatureDespawn(Creature* summoned) override
+    {
+        m_spores.erase(summoned->GetObjectGuid());
+    }
+
+    void RecordFungalBloom(Player const& player)
+    {
+        if (m_creature->IsAlive() && m_creature->IsInCombat())
+            m_bloomRecipients.insert(player.GetObjectGuid());
     }
 
     void ExecuteAction(uint32 action) override
@@ -83,6 +114,68 @@ struct boss_loathebAI : public BossAI
             }
             default: break;
         }
+    }
+
+private:
+    GuidSet m_spores;
+    GuidSet m_bloomRecipients;
+
+    void ClearSpores()
+    {
+        Map* map = m_creature->GetMap();
+        GuidSet spores;
+        spores.swap(m_spores);
+        for (ObjectGuid guid : spores)
+            if (Creature* spore = map->GetCreature(guid); spore && spore->IsTemporarySummon() && !map->IsInRemoveList(spore))
+                static_cast<TemporarySpawn*>(spore)->UnSummon();
+    }
+
+    void ClearFungalBloom()
+    {
+        for (ObjectGuid guid : m_bloomRecipients)
+            if (Player* player = m_creature->GetMap()->GetPlayer(guid))
+                player->RemoveAurasDueToSpell(SPELL_FUNGAL_BLOOM);
+        m_bloomRecipients.clear();
+    }
+};
+
+// 29234 - Summon Spore
+struct SummonLoathebSpore : public SpellScript
+{
+    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
+    {
+        Unit const* caster = spell->GetCaster();
+        if (effIdx != EFFECT_INDEX_0 || !caster || caster->GetEntry() != NPC_LOATHEB)
+            return;
+
+        // Use the opposite of the two room corners as Loatheb moves around the room.
+        static Position const firstCorner(2951.f, -4016.f, 274.f);
+        static Position const secondCorner(2870.f, -3978.f, 274.f);
+        Position const& origin = caster->GetPosition();
+        Position const& corner = origin.GetDistance2d(firstCorner) >= origin.GetDistance2d(secondCorner) ? firstCorner : secondCorner;
+        spell->m_targets.setDestination(corner.x, corner.y, corner.z);
+    }
+};
+
+// 29232 - Fungal Bloom
+struct LoathebFungalBloom : public SpellScript
+{
+    void OnInit(Spell* spell) const override
+    {
+        for (SpellEffectIndex effIdx : {EFFECT_INDEX_0, EFFECT_INDEX_1, EFFECT_INDEX_2})
+            spell->SetFilteringScheme(effIdx, true, SCHEME_CLOSEST);
+    }
+
+    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
+    {
+        Unit* target = spell->GetUnitTarget();
+        Unit* spore = spell->GetCaster();
+        if (effIdx != EFFECT_INDEX_0 || !target || !target->IsPlayer() || !spore || spore->GetEntry() != NPC_SPORE)
+            return;
+
+        Creature* boss = spore->GetMap()->GetCreature(spore->GetSpawnerGuid());
+        if (auto* loatheb = boss ? dynamic_cast<boss_loathebAI*>(boss->AI()) : nullptr)
+            loatheb->RecordFungalBloom(*static_cast<Player*>(target));
     }
 };
 
@@ -124,4 +217,6 @@ void AddSC_boss_loatheb()
     newScript->RegisterSelf();
 
     RegisterSpellScript<CorruptedMind>("spell_loatheb_corrupted_mind");
+    RegisterSpellScript<LoathebFungalBloom>("spell_loatheb_fungal_bloom");
+    RegisterSpellScript<SummonLoathebSpore>("spell_loatheb_summon_spore");
 }

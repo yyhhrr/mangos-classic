@@ -24,7 +24,10 @@ EndScriptData
 */
 
 #include "AI/ScriptDevAI/include/sc_common.h"
+#include "Maps/SpawnGroup.h"
 #include "naxxramas.h"
+
+static constexpr uint32 heiganPassageGroups[] = {5330001, 5330025, 5330026, 5330027};
 
 static const DialogueEntry naxxDialogue[] =
 {
@@ -252,7 +255,7 @@ static void SetMaexxnaEntranceState(GameObject* door, uint32 faerlina, uint32 ma
     door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
 }
 
-static void SetNothDoorState(GameObject* door, bool open)
+static void SetPlagueQuarterDoorState(GameObject* door, bool open)
 {
     door->SetGoState(open ? GO_STATE_ACTIVE : GO_STATE_READY);
     door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
@@ -282,18 +285,19 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 
         // Plague Quarter
         case GO_PLAG_NOTH_ENTRY_DOOR:
-            SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] != IN_PROGRESS);
+            SetPlagueQuarterDoorState(gameObject, m_auiEncounter[TYPE_NOTH] != IN_PROGRESS);
             break;
         case GO_PLAG_NOTH_EXIT_DOOR:
-            SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE);
+            SetPlagueQuarterDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE);
             break;
         case GO_PLAG_HEIG_ENTRY_DOOR:
-            SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE && m_auiEncounter[TYPE_HEIGAN] != IN_PROGRESS);
+            SetPlagueQuarterDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE && m_auiEncounter[TYPE_HEIGAN] != IN_PROGRESS);
             break;
         case GO_PLAG_HEIG_EXIT_HALLWAY:
             gameObject->SetGoState(m_auiEncounter[TYPE_HEIGAN] == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case GO_PLAG_LOAT_DOOR:
+            SetPlagueQuarterDoorState(gameObject, m_auiEncounter[TYPE_HEIGAN] == DONE && m_auiEncounter[TYPE_LOATHEB] != IN_PROGRESS);
             break;
 
         // Military Quarter
@@ -482,6 +486,12 @@ bool instance_naxxramas::IsEncounterInProgress() const
     return m_auiEncounter[TYPE_GOTHIK] == SPECIAL;
 }
 
+bool instance_naxxramas::CanSpawnCreatureGroup(uint32 groupId) const
+{
+    return m_auiEncounter[TYPE_HEIGAN] != DONE ||
+        std::find(std::begin(heiganPassageGroups), std::end(heiganPassageGroups), groupId) == std::end(heiganPassageGroups);
+}
+
 void instance_naxxramas::SetData(uint32 type, uint32 data)
 {
     switch (type)
@@ -520,12 +530,12 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
         case TYPE_NOTH:
             m_auiEncounter[type] = data;
             if (GameObject* entrance = GetSingleGameObjectFromStorage(GO_PLAG_NOTH_ENTRY_DOOR))
-                SetNothDoorState(entrance, data != IN_PROGRESS);
+                SetPlagueQuarterDoorState(entrance, data != IN_PROGRESS);
             if (GameObject* exit = GetSingleGameObjectFromStorage(GO_PLAG_NOTH_EXIT_DOOR))
-                SetNothDoorState(exit, data == DONE);
+                SetPlagueQuarterDoorState(exit, data == DONE);
             if (m_auiEncounter[TYPE_HEIGAN] != IN_PROGRESS)
                 if (GameObject* heiganEntrance = GetSingleGameObjectFromStorage(GO_PLAG_HEIG_ENTRY_DOOR))
-                    SetNothDoorState(heiganEntrance, data == DONE);
+                    SetPlagueQuarterDoorState(heiganEntrance, data == DONE);
             break;
         case TYPE_HEIGAN:
             m_auiEncounter[type] = data;
@@ -537,11 +547,20 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
             }
             if (GameObject* hallwayExit = GetSingleGameObjectFromStorage(GO_PLAG_HEIG_EXIT_HALLWAY))
                 hallwayExit->SetGoState(data == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
+            if (GameObject* loathebEntrance = GetSingleGameObjectFromStorage(GO_PLAG_LOAT_DOOR))
+                SetPlagueQuarterDoorState(loathebEntrance, data == DONE && m_auiEncounter[TYPE_LOATHEB] != IN_PROGRESS);
+            if (data == DONE)
+                for (uint32 groupId : heiganPassageGroups)
+                    if (SpawnGroup* group = instance->GetSpawnManager().GetSpawnGroup(groupId))
+                        group->Despawn(0, 1);
             break;
         case TYPE_LOATHEB:
+        {
+            bool const newlyCompleted = data == DONE && m_auiEncounter[type] != DONE;
             m_auiEncounter[type] = data;
-            DoUseDoorOrButton(GO_PLAG_LOAT_DOOR);
-            if (data == DONE)
+            if (GameObject* door = GetSingleGameObjectFromStorage(GO_PLAG_LOAT_DOOR))
+                SetPlagueQuarterDoorState(door, m_auiEncounter[TYPE_HEIGAN] == DONE && data != IN_PROGRESS);
+            if (newlyCompleted)
             {
                 DoUseDoorOrButton(GO_PLAG_EYE_RAMP);
                 DoUseDoorOrButton(GO_PLAG_EYE_BOSS);
@@ -550,6 +569,7 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 m_tauntTimer = 5000;
             }
             break;
+        }
         case TYPE_RAZUVIOUS:
             m_auiEncounter[type] = data;
             break;

@@ -235,6 +235,8 @@ INSERT INTO spell_scripts(Id, ScriptName) VALUES
 (28835,'spell_horsemen_mark'),
 (28961,'spell_summon_corpse_scarabs'),
 (29201,'spell_loatheb_corrupted_mind'),
+(29232,'spell_loatheb_fungal_bloom'),
+(29234,'spell_loatheb_summon_spore'),
 (29208,'spell_blink_noth'),
 (29209,'spell_blink_noth'),
 (29210,'spell_blink_noth'),

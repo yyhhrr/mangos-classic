@@ -54,6 +54,41 @@
 
 extern pEffect SpellEffects[MAX_SPELL_EFFECTS];
 
+static bool IsCorruptedMindHealingOrCuringSpell(SpellEntry const* spell)
+{
+    switch (spell->SpellFamilyName)
+    {
+        case SPELLFAMILY_PRIEST:
+            if (spell->IsFitToFamilyMask(uint64(0x00400001)) || spell->Id == 15286) // Holy Nova, Power Word: Shield, Vampiric Embrace
+                return true;
+            break;
+        case SPELLFAMILY_DRUID:
+        case SPELLFAMILY_SHAMAN:
+        case SPELLFAMILY_PALADIN:
+            break;
+        default:
+            return false;
+    }
+
+    return IsSpellHaveEffect(spell, SPELL_EFFECT_HEAL) ||
+        IsSpellHaveEffect(spell, SPELL_EFFECT_HEAL_MAX_HEALTH) ||
+        IsSpellHaveAura(spell, SPELL_AURA_PERIODIC_HEAL) ||
+        IsSpellHaveEffect(spell, SPELL_EFFECT_DISPEL);
+}
+
+static void StartCorruptedMindCooldown(Unit& caster)
+{
+    for (uint32 marker : {29185u, 29194u, 29196u, 29198u})
+    {
+        if (Aura* aura = caster.GetAura(marker, EFFECT_INDEX_0))
+        {
+            caster.CastSpell(&caster, aura->GetSpellProto()->EffectTriggerSpell[EFFECT_INDEX_0],
+                TRIGGERED_OLD_TRIGGERED, nullptr, aura);
+            return;
+        }
+    }
+}
+
 class PrioritizeManaUnitWraper
 {
     public:
@@ -3309,6 +3344,10 @@ SpellCastResult Spell::cast(bool skipCheck)
 
     OnCast();
 
+    // Only a successful player cast consumes a Corrupted Mind healing allowance.
+    if (m_trueCaster->IsPlayer() && !m_IsTriggeredSpell && !m_castItemGuid && IsCorruptedMindHealingOrCuringSpell(m_spellInfo))
+        StartCorruptedMindCooldown(*m_caster);
+
     if (!m_IsTriggeredSpell && !m_trueCaster->IsGameObject() && !m_spellInfo->HasAttribute(SPELL_ATTR_EX2_NOT_AN_ACTION))
         m_caster->RemoveAurasOnCast(AURA_INTERRUPT_FLAG_ACTION_LATE, m_spellInfo);
 
@@ -4834,7 +4873,11 @@ SpellCastResult Spell::CheckCast(bool strict)
                     return SPELL_FAILED_MOVING;
             }
 
-            // Loatheb Corrupted Mind and Nefarian class calls spell failed
+            if (!m_IsTriggeredSpell && !m_castItemGuid && m_caster->HasOverrideScript(4327) &&
+                IsCorruptedMindHealingOrCuringSpell(m_spellInfo))
+                return SPELL_FAILED_FIZZLE;
+
+            // Nefarian class calls
             switch (m_spellInfo->SpellFamilyName)
             {
                 case SPELLFAMILY_DRUID:
@@ -4842,19 +4885,6 @@ SpellCastResult Spell::CheckCast(bool strict)
                     if (IsSpellHaveAura(m_spellInfo, SPELL_AURA_MOD_SHAPESHIFT))
                         if (m_caster->HasOverrideScript(3655))
                             return SPELL_FAILED_TARGET_AURASTATE;
-                    //[[fallthrough]]
-                }
-                case SPELLFAMILY_PRIEST:
-                case SPELLFAMILY_SHAMAN:
-                case SPELLFAMILY_PALADIN:
-                {
-                    if (IsSpellHaveEffect(m_spellInfo, SPELL_EFFECT_HEAL) ||
-                        IsSpellHaveAura(m_spellInfo, SPELL_AURA_PERIODIC_HEAL) ||
-                        IsSpellHaveEffect(m_spellInfo, SPELL_EFFECT_DISPEL))
-                    {
-                        if (m_caster->HasOverrideScript(4327))
-                            return SPELL_FAILED_FIZZLE;
-                    }
                     break;
                 }
                 case SPELLFAMILY_WARRIOR:
