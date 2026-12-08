@@ -2372,7 +2372,7 @@ float Unit::CalcArmorReducedDamage(WorldObject* attacker, Unit* victim, const fl
     return (newdamage > 1) ? newdamage : 1.0f;
 }
 
-void Unit::CalculateDamageAbsorbAndResist(Unit* caster, SpellSchoolMask schoolMask, DamageEffectType damagetype, const uint32 damage, uint32* absorb, int32* resist, bool canReflect, bool canResist, bool binary)
+void Unit::CalculateDamageAbsorbAndResist(Unit* caster, SpellSchoolMask schoolMask, DamageEffectType damagetype, const uint32 damage, uint32* absorb, int32* resist, bool canReflect, bool canResist, bool binary, bool ignorePenetration)
 {
     if (!IsAlive() || !damage)
         return;
@@ -2382,7 +2382,7 @@ void Unit::CalculateDamageAbsorbAndResist(Unit* caster, SpellSchoolMask schoolMa
     // Magic damage, check for resists
     if (canResist && (schoolMask & SPELL_SCHOOL_MASK_MAGIC) && (!binary || damagetype == DOT))
     {
-        const float multiplier = Unit::RollMagicResistanceMultiplierOutcomeAgainst(caster, this, schoolMask, damagetype, binary);
+        const float multiplier = Unit::RollMagicResistanceMultiplierOutcomeAgainst(caster, this, schoolMask, damagetype, binary, ignorePenetration);
         *resist = int32(int64(damage) * multiplier);
         remainingDamage -= *resist;
     }
@@ -2613,7 +2613,7 @@ void Unit::CalculateAbsorbResistBlock(Unit* caster, SpellNonMeleeDamage* spellDa
         spellDamageInfo->damage -= spellDamageInfo->blocked;
     }
 
-    CalculateDamageAbsorbAndResist(caster, GetSchoolMask(spellDamageInfo->school), SPELL_DIRECT_DAMAGE, spellDamageInfo->damage, &spellDamageInfo->absorb, &spellDamageInfo->resist, IsReflectableSpell(spellInfo), IsResistableSpell(spellInfo), IsBinarySpell(*spellInfo));
+    CalculateDamageAbsorbAndResist(caster, GetSchoolMask(spellDamageInfo->school), SPELL_DIRECT_DAMAGE, spellDamageInfo->damage, &spellDamageInfo->absorb, &spellDamageInfo->resist, IsReflectableSpell(spellInfo), IsResistableSpell(spellInfo), IsBinarySpell(*spellInfo), spellInfo->HasAttribute(SPELL_ATTR_SS_IGNORE_RESISTANCE_PENETRATION));
 
     const uint32 bonus = (spellDamageInfo->resist < 0 ? uint32(std::abs(spellDamageInfo->resist)) : 0);
     spellDamageInfo->damage += bonus;
@@ -3929,7 +3929,7 @@ int32 Unit::GetResistancePenetration(SpellSchools school) const
     return -(GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_TARGET_RESISTANCE, (1 << school)));
 }
 
-float Unit::CalculateEffectiveMagicResistancePercent(const Unit* attacker, SpellSchoolMask schoolMask, bool binary) const
+float Unit::CalculateEffectiveMagicResistancePercent(const Unit* attacker, SpellSchoolMask schoolMask, bool binary, bool ignorePenetration) const
 {
     // Non-magical or contains Physical as a component (such as Chaos) - ignores resistances completely
     if (!schoolMask || (schoolMask & SPELL_SCHOOL_MASK_NORMAL))
@@ -3943,7 +3943,7 @@ float Unit::CalculateEffectiveMagicResistancePercent(const Unit* attacker, Spell
         if (schools & 1)
         {
             int32 amount = GetResistance(SpellSchools(school));
-            int32 penetration = attacker ? attacker->GetResistancePenetration(SpellSchools(school)) : 0;
+            int32 penetration = attacker && !ignorePenetration ? attacker->GetResistancePenetration(SpellSchools(school)) : 0;
 
             // Modify by penetration, but can't go negative with it
             int32 result = (amount - penetration);
@@ -3982,9 +3982,9 @@ float Unit::CalculateEffectiveMagicResistancePercent(const Unit* attacker, Spell
     return percent;
 }
 
-float Unit::RollMagicResistanceMultiplierOutcomeAgainst(const Unit* attacker, const Unit *victim, SpellSchoolMask schoolMask, DamageEffectType dmgType, bool binary)
+float Unit::RollMagicResistanceMultiplierOutcomeAgainst(const Unit* attacker, const Unit *victim, SpellSchoolMask schoolMask, DamageEffectType dmgType, bool binary, bool ignorePenetration)
 {
-    float percentage = victim->CalculateEffectiveMagicResistancePercent(attacker, schoolMask);
+    float percentage = victim->CalculateEffectiveMagicResistancePercent(attacker, schoolMask, false, ignorePenetration);
 
     // Magic vulnerability instead of magic resistance:
     if (percentage < 0)
@@ -4033,7 +4033,8 @@ float Unit::CalculateSpellResistChance(const Unit* victim, SpellSchoolMask schoo
     if (IsResistableSpell(spell) && spell->DmgClass == SPELL_DAMAGE_CLASS_MAGIC)
     {
         const bool binary = IsBinarySpell(*spell);
-        const float percent = victim->CalculateEffectiveMagicResistancePercent(this, schoolMask, binary);
+        const float percent = victim->CalculateEffectiveMagicResistancePercent(this, schoolMask, binary,
+            spell->HasAttribute(SPELL_ATTR_SS_IGNORE_RESISTANCE_PENETRATION));
         if (percent > 0)
         {
             if (binary)

@@ -191,6 +191,8 @@ enum SpellAttributesServerside
     SPELL_ATTR_SS_AOE_CAP                      = 0x00000002,
     SPELL_ATTR_SS_IGNORE_EVADE                 = 0x00000004,
     SPELL_ATTR_SS_FACING_BACK                  = 0x00000008,
+    SPELL_ATTR_SS_IGNORE_RESISTANCE_PENETRATION = 0x00000010,
+    SPELL_ATTR_SS_BLOCK_HELPFUL_LINE_OF_SIGHT  = 0x00000020,
 };
 
 enum SpellCastResult : uint32

@@ -142,6 +142,15 @@ static void ClearThaddiusCharges(Player& player)
     player.RemoveAurasDueToSpell(SPELL_THADDIUS_NEGATIVE_CHARGE_BUFF);
 }
 
+static void ClearSapphironAuras(Player& player)
+{
+    player.RemoveAurasDueToSpell(SPELL_SAPPHIRON_ICEBOLT);
+    player.RemoveAurasDueToSpell(SPELL_SAPPHIRON_ICEBOLT_IMMUNITY);
+    player.RemoveAurasDueToSpell(SPELL_SAPPHIRON_FROST_AURA_DAMAGE);
+    player.RemoveAurasDueToSpell(SPELL_SAPPHIRON_LIFE_DRAIN);
+    player.RemoveAurasDueToSpell(SPELL_SAPPHIRON_BLIZZARD_CHILL);
+}
+
 void instance_naxxramas::OnPlayerEnter(Player* player)
 {
     // A persisted injection can outlive the attempt during a disconnect or restart.
@@ -157,20 +166,18 @@ void instance_naxxramas::OnPlayerEnter(Player* player)
             player->RemoveAurasDueToSpell(SPELL_THADDIUS_NEGATIVE_CHARGE_BUFF);
     }
 
-    // Function only used to summon Sapphiron in case of server reload
-    if (GetData(TYPE_SAPPHIRON) != SPECIAL)
-        return;
+    if (GetData(TYPE_SAPPHIRON) != IN_PROGRESS)
+        ClearSapphironAuras(*player);
 
-    // Check if already summoned
-    if (GetSingleCreatureFromStorage(NPC_SAPPHIRON, true))
-        return;
-
-    player->SummonCreature(NPC_SAPPHIRON, sapphironPositions[0], sapphironPositions[1], sapphironPositions[2], sapphironPositions[3], TEMPSPAWN_DEAD_DESPAWN, 0);
+    // A pending birth animation owns the spawn until its timer expires.
+    if (GetData(TYPE_SAPPHIRON) == SPECIAL && !m_sapphironSpawnTimer)
+        UpdateSapphironSpawn(player);
 }
 
 void instance_naxxramas::OnPlayerLeave(Player* player)
 {
     player->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
+    ClearSapphironAuras(*player);
 
     if (Creature* maexxna = GetSingleCreatureFromStorage(NPC_MAEXXNA, true); maexxna && maexxna->AI())
         maexxna->AI()->ReceiveAIEvent(AI_EVENT_CUSTOM_A, player, player, 0);
@@ -325,6 +332,23 @@ void instance_naxxramas::UpdateGluthDoors()
         SetThaddiusEntranceState(entrance, GetData(TYPE_GLUTH), GetData(TYPE_THADDIUS));
 }
 
+void instance_naxxramas::UpdateSapphironDoor()
+{
+    if (GameObject* door = GetSingleGameObjectFromStorage(GO_KELTHUZAD_WATERFALL_DOOR, true))
+        SetEncounterDoorState(door, GetData(TYPE_SAPPHIRON) == DONE);
+}
+
+void instance_naxxramas::UpdateSapphironSpawn(Player* player)
+{
+    m_sapphironSpawnTimer = 0;
+    if (GetData(TYPE_SAPPHIRON) != SPECIAL || GetSingleCreatureFromStorage(NPC_SAPPHIRON, true))
+        return;
+
+    if (!player || !player->SummonCreature(NPC_SAPPHIRON, sapphironPositions[0], sapphironPositions[1],
+        sapphironPositions[2], sapphironPositions[3], TEMPSPAWN_DEAD_DESPAWN, 0))
+        m_sapphironSpawnTimer = IN_MILLISECONDS;
+}
+
 Creature* instance_naxxramas::GetThaddiusCoil(uint32 addEntry) const
 {
     Creature* add = GetSingleCreatureFromStorage(addEntry, true);
@@ -430,8 +454,7 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 
         // Frostwyrm Lair
         case GO_KELTHUZAD_WATERFALL_DOOR:
-            if (m_auiEncounter[TYPE_SAPPHIRON] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            SetEncounterDoorState(gameObject, GetData(TYPE_SAPPHIRON) == DONE);
             break;
         case GO_KELTHUZAD_EXIT_DOOR:
         case GO_KELTHUZAD_WINDOW_1:
@@ -893,15 +916,19 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
             }
             break;
         case TYPE_SAPPHIRON:
+            if (m_auiEncounter[type] == data || m_auiEncounter[type] == DONE)
+                return;
+
             m_auiEncounter[type] = data;
+            m_sapphironSpawnTimer = data == SPECIAL ? 22 * IN_MILLISECONDS : 0;
+            UpdateSapphironDoor();
+            if (data == DONE || data == FAIL)
+                for (auto const& reference : instance->GetPlayers())
+                    if (Player* player = reference.getSource())
+                        ClearSapphironAuras(*player);
+
             if (data == DONE)
-            {
-                DoUseDoorOrButton(GO_KELTHUZAD_WATERFALL_DOOR);
                 StartNextDialogueText(NPC_KELTHUZAD);
-            }
-            // Start Sapph summoning process
-            if (data == SPECIAL)
-                m_sapphironSpawnTimer = 22000;
             break;
         case TYPE_KELTHUZAD:
             m_auiEncounter[type] = data;
@@ -952,12 +979,14 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
     {
         OUT_SAVE_INST_DATA;
 
+        uint32 const sapphiron = GetData(TYPE_SAPPHIRON);
+        uint32 const savedSapphiron = sapphiron == FAIL || sapphiron == IN_PROGRESS ? SPECIAL : sapphiron;
         std::ostringstream saveStream;
         saveStream << m_auiEncounter[0] << " " << m_auiEncounter[1] << " " << m_auiEncounter[2] << " "
                    << m_auiEncounter[3] << " " << m_auiEncounter[4] << " " << m_auiEncounter[5] << " "
                    << m_auiEncounter[6] << " " << m_auiEncounter[7] << " " << m_auiEncounter[8] << " "
                    << m_auiEncounter[9] << " " << m_auiEncounter[10] << " " << m_auiEncounter[11] << " "
-                   << m_auiEncounter[12] << " " << m_auiEncounter[13] << " " << m_auiEncounter[14] << " " << m_auiEncounter[15];
+                   << m_auiEncounter[12] << " " << savedSapphiron << " " << m_auiEncounter[14] << " " << m_auiEncounter[15];
 
         m_strInstData = saveStream.str();
 
@@ -982,6 +1011,9 @@ void instance_naxxramas::Load(const char* chrIn)
                >> m_auiEncounter[8] >> m_auiEncounter[9] >> m_auiEncounter[10] >> m_auiEncounter[11]
                >> m_auiEncounter[12] >> m_auiEncounter[13] >> m_auiEncounter[14] >> m_auiEncounter[15];
 
+    if (GetData(TYPE_SAPPHIRON) == IN_PROGRESS || GetData(TYPE_SAPPHIRON) == FAIL)
+        m_auiEncounter[TYPE_SAPPHIRON] = SPECIAL;
+
     for (uint32& i : m_auiEncounter)
     {
         if (i == IN_PROGRESS)
@@ -993,6 +1025,7 @@ void instance_naxxramas::Load(const char* chrIn)
 
     UpdateHorsemenDoor();
     UpdateGluthDoors();
+    UpdateSapphironDoor();
     SetThaddiusCoilsOverloaded(GetData(TYPE_THADDIUS) == DONE);
     if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
         SetEncounterDoorState(exit, m_auiEncounter[TYPE_PATCHWERK] == DONE);
@@ -1185,12 +1218,7 @@ void instance_naxxramas::Update(uint32 diff)
     if (m_sapphironSpawnTimer)
     {
         if (m_sapphironSpawnTimer <= diff)
-        {
-            if (Player* player = GetPlayerInMap())
-                player->SummonCreature(NPC_SAPPHIRON, sapphironPositions[0], sapphironPositions[1], sapphironPositions[2], sapphironPositions[3], TEMPSPAWN_DEAD_DESPAWN, 0);
-
-            m_sapphironSpawnTimer = 0;
-        }
+            UpdateSapphironSpawn(GetPlayerInMap());
         else
             m_sapphironSpawnTimer -= diff;
     }

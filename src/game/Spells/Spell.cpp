@@ -54,6 +54,15 @@
 
 extern pEffect SpellEffects[MAX_SPELL_EFFECTS];
 
+static bool HasAuraBlockingHelpfulLineOfSight(Unit const& target)
+{
+    for (Aura const* stun : target.GetAurasByType(SPELL_AURA_MOD_STUN))
+        if (stun->GetSpellProto()->HasAttribute(SPELL_ATTR_SS_BLOCK_HELPFUL_LINE_OF_SIGHT))
+            return true;
+
+    return false;
+}
+
 static bool IsCorruptedMindHealingOrCuringSpell(SpellEntry const* spell)
 {
     switch (spell->SpellFamilyName)
@@ -4980,7 +4989,9 @@ SpellCastResult Spell::CheckCast(bool strict)
                     }
                 }
 
-                if (!IsIgnoreLosSpell(m_spellInfo) && !m_IsTriggeredSpell && !m_trueCaster->IsWithinLOSInMap(target, true))
+                if (!m_IsTriggeredSpell &&
+                    ((!IsIgnoreLosSpell(m_spellInfo) && !m_trueCaster->IsWithinLOSInMap(target, true)) ||
+                     (HasAuraBlockingHelpfulLineOfSight(*target) && IsPositiveSpell(m_spellInfo->Id, m_trueCaster, target))))
                     return SPELL_FAILED_LINE_OF_SIGHT;
 
                 if (m_trueCaster->IsPlayer())
@@ -7099,6 +7110,10 @@ bool Spell::CheckTarget(Unit* target, SpellEffectIndex eff, bool targetB, bool n
     }
 
     WorldObject* affectiveCaster = GetAffectiveCaster();
+    if (target != affectiveCaster && HasAuraBlockingHelpfulLineOfSight(*target) &&
+        IsPositiveEffect(m_spellInfo, eff, affectiveCaster, target))
+        return false;
+
     uint32 targetType;
     SpellTargetInfo info;
     if (!targetB)

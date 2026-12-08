@@ -14,334 +14,780 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
-/* ScriptData
-SDName: Boss_Sapphiron
-SD%Complete: 100
-SDComment:
-SDCategory: Naxxramas
-EndScriptData */
+/* ContentData
+boss_sapphiron
+go_sapphiron_birth
+EndContentData */
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
 #include "naxxramas.h"
 
+namespace
+{
 enum
 {
-    EMOTE_BREATH                = 7213,
-    EMOTE_GENERIC_ENRAGED       = 2384,
+    EMOTE_BREATH                 = 7213,
+    EMOTE_GENERIC_ENRAGED        = 2384,
 
-    // All phases spells
-    SPELL_DOUBLE_ATTACK         = 19818,
-    SPELL_FROST_AURA            = 28529,            // Periodically triggers 28531
-    SPELL_BESERK                = 26662,
+    SPELL_DOUBLE_ATTACK          = 19818,
+    SPELL_FROST_AURA             = 28529,
+    SPELL_BERSERK                = 26662,
+    SPELL_SUMMON_BLIZZARD        = 28561,
+    SPELL_DRAGON_HOVER           = 18430,
+    SPELL_ICEBOLT_INIT           = 28526,
+    SPELL_ICEBLOCK_SUMMON        = 28535,
+    SPELL_FROST_BREATH_VISUAL    = 30101,
+    SPELL_FROST_BREATH           = 28524,
+    SPELL_FROST_BREATH_ENTRANCE  = 29318,
+    SPELL_SUMMON_WING_BUFFET     = 29329,
+    SPELL_VANISH_PURGE           = 18461,
 
-    // Ground phase spells
-    SPELL_CLEAVE                = 19983,
-    SPELL_TAIL_SWEEP            = 15847,
-    SPELL_LIFE_DRAIN            = 28542,
-    SPELL_SUMMON_BLIZZARD_INIT  = 28560,
-    SPELL_SUMMON_BLIZZARD       = 28561,
-
-    // Air phase spells
-    SPELL_DRAGON_HOVER          = 18430,
-    SPELL_ICEBOLT_INIT          = 28526,            // Triggers spell 28522 (Icebolt)
-    SPELL_ICEBOLT               = 28522,
-    SPELL_ICEBOLT_IMMUNITY      = 31800,
-    SPELL_ICEBLOCK_SUMMON       = 28535,
-    SPELL_FROST_BREATH_DUMMY    = 30101,
-    SPELL_FROST_BREATH          = 28524,            // Triggers spells 29318 (Frost Breath) and 30132 (Despawn Ice Block)
-    SPELL_DESPAWN_ICEBLOCK_GO   = 28523,
-    SPELL_SUMMON_WING_BUFFET    = 29329,
-    SPELL_DESPAWN_WING_BUFFET   = 29330,            // Triggers spell 29336 (Despawn Buffet)
-    SPELL_DESPAWN_BUFFET_EFFECT = 29336,
-
-    NPC_BLIZZARD                = 16474,
-
-    SPELLSET_GROUND             = 1598901,
-    SPELLSET_AIR                = 1598902,
-    SPELLSET_NULL               = 1598903,
+    NPC_BLIZZARD                 = 16474,
+    NPC_WING_BUFFET              = 17025,
+    GO_ICE_BLOCK                 = 181247,
+    SPELLSET_GROUND              = 1598901,
+    POINT_LIFT_OFF               = 1,
+    POINT_BLIZZARD_DRIFT         = 2,
 };
 
-static const float aLiftOffPosition[3] = {3522.386f, -5236.784f, 137.709f};
+constexpr float LiftOffX = 3522.386f;
+constexpr float LiftOffY = -5236.784f;
+constexpr float LiftOffZ = 137.709f;
+constexpr uint32 MaxIcebolts = 5;
+constexpr auto IceboltTravelGrace = 2500ms;
+constexpr uint32 IceBlockLifetime = 60;
 
-enum SapphironPhases
+enum class SapphironPhase
 {
-    PHASE_GROUND        = 1,
-    PHASE_LIFT_OFF      = 2,
+    Ground,
+    MovingToCenter,
+    Air,
+    Breathing,
+    Landing,
 };
 
-enum SapphironActions
+enum SapphironTimers
 {
-    SAPPHIRON_AIR_PHASE,
-    SAPPHIRON_LANDING_PHASE,
-    SAPPHIRON_GROUND_PHASE,
     SAPPHIRON_BERSERK,
-    SAPPHIRON_ACTION_MAX,
+    SAPPHIRON_TAKEOFF,
+    SAPPHIRON_REACH_CENTER,
+    SAPPHIRON_ICEBOLT,
+    SAPPHIRON_BREATH_RETRY,
+    SAPPHIRON_AIR_TIMEOUT,
+    SAPPHIRON_LAND,
+    SAPPHIRON_CHECK_ROOM,
+    SAPPHIRON_DRIFT_BLIZZARDS,
 };
+
+bool IsInSapphironRoom(WorldObject const& object)
+{
+    // The WMO group also includes the entrance tunnel. Bound the chamber at both passages.
+    return object.GetPositionY() >= -5320.0f && object.GetPositionY() <= -5158.0f &&
+        object.GetPositionZ() >= 120.0f && object.GetPositionZ() <= 165.0f &&
+        object.IsWithinDist2d(LiftOffX, LiftOffY, 105.0f);
+}
+
+bool IsSapphironTarget(Unit const& unit)
+{
+    if (!unit.IsAlive())
+        return false;
+
+    Player const* player = unit.GetBeneficiaryPlayer();
+    return !player || !player->IsGameMaster();
+}
+
+bool IceBlockShields(GameObject const& block, Unit const& target)
+{
+    // Use the position at impact and the footprint of the ice block display model.
+    constexpr float iceRadius = 1.8f;
+    constexpr float eyeHeight = 1.5f;
+    float const dx = target.GetPositionX() - LiftOffX;
+    float const dy = target.GetPositionY() - LiftOffY;
+    float const rayLengthSquared = dx * dx + dy * dy;
+    if (rayLengthSquared <= 0.0f)
+        return false;
+
+    float const blockX = block.GetPositionX() - LiftOffX;
+    float const blockY = block.GetPositionY() - LiftOffY;
+    float const alongRay = (dx * blockX + dy * blockY) / rayLengthSquared;
+    if (alongRay <= 0.0f || alongRay >= 1.0f)
+        return false;
+
+    float const offsetX = blockX - alongRay * dx;
+    float const offsetY = blockY - alongRay * dy;
+    float const height = LiftOffZ + eyeHeight + alongRay * (target.GetPositionZ() - LiftOffZ) - block.GetPositionZ();
+    return offsetX * offsetX + offsetY * offsetY <= iceRadius * iceRadius && height >= -1.0f && height <= 4.0f;
+}
+
+void ExtendIceAura(Unit& target, uint32 spell, ObjectGuid caster)
+{
+    if (SpellAuraHolder* holder = target.GetSpellAuraHolder(spell, caster))
+    {
+        holder->SetAuraMaxDuration(IceBlockLifetime * IN_MILLISECONDS);
+        holder->SetAuraDuration(holder->GetAuraMaxDuration());
+        holder->UpdateAuraDuration();
+    }
+}
+} // namespace
 
 struct boss_sapphironAI : public BossAI
 {
-    boss_sapphironAI(Creature* creature) : BossAI(creature, SAPPHIRON_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData())),
-        m_iceboltCount(0), m_phase(PHASE_GROUND)
+    explicit boss_sapphironAI(Creature* creature) : BossAI(creature, 0), m_instance(creature->GetInstanceData())
     {
         SetDataType(TYPE_SAPPHIRON);
-        AddCombatAction(SAPPHIRON_BERSERK, 15u * MINUTE * IN_MILLISECONDS);
-        AddCombatAction(SAPPHIRON_AIR_PHASE, 46s);
-        AddCustomAction(SAPPHIRON_LANDING_PHASE, true, [&]() { HandleLandingPhase(); }, TIMER_COMBAT_COMBAT);
-        AddCustomAction(SAPPHIRON_GROUND_PHASE, true, [&]() { HandleGroundPhase(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_BERSERK, true, [this] { Berserk(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_TAKEOFF, true, [this] { MoveToTakeoffPoint(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_REACH_CENTER, true, [this] { FinishMovingToCenter(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_ICEBOLT, true, [this] { PrepareIcebolt(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_BREATH_RETRY, true, [this] { CastBreath(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_AIR_TIMEOUT, true, [this] { RecoverAirPhase(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_LAND, true, [this] { ReturnToGround(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_CHECK_ROOM, true, [this] { CheckRoom(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(SAPPHIRON_DRIFT_BLIZZARDS, true, [this] { DriftBlizzards(); }, TIMER_COMBAT_COMBAT);
     }
-
-    ScriptedInstance* m_instance;
-
-    uint32 m_iceboltCount;
-    SapphironPhases m_phase;
 
     void Reset() override
     {
-        BossAI:: Reset();
-
-        m_iceboltCount = 0;
-        m_phase = PHASE_GROUND;
-
-        SetCombatMovement(true);
-        SetDeathPrevention(false);
-        SetMeleeEnabled(true);
-        m_creature->SetHover(false);
-
+        StopEncounter();
+        BossAI::Reset();
+        m_creature->SetSpellList(SPELLSET_GROUND);
         DoCastSpellIfCan(nullptr, SPELL_DOUBLE_ATTACK, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
-    }
-
-    uint32 GetSubsequentActionTimer(uint32 action)
-    {
-        switch (action)
-        {
-            case SAPPHIRON_BERSERK: return 300u * IN_MILLISECONDS;
-            case SAPPHIRON_AIR_PHASE: return 46u * IN_MILLISECONDS;
-            default: return 0;
-        }
     }
 
     void Aggro(Unit* who) override
     {
         BossAI::Aggro(who);
+        if (!IsEncounterActive())
+            return;
+
         DoCastSpellIfCan(nullptr, SPELL_FROST_AURA, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
+        ResetTimer(SAPPHIRON_BERSERK, 15min);
+        ResetTimer(SAPPHIRON_TAKEOFF, 45s);
+        ResetTimer(SAPPHIRON_CHECK_ROOM, 1s);
     }
 
-    void JustSummoned(Creature* summoned) override
+    void EnterEvadeMode() override
     {
-        if (summoned->GetEntry() == NPC_BLIZZARD)
+        StopEncounter();
+        BossAI::EnterEvadeMode();
+    }
+
+    void JustDied(Unit* killer) override
+    {
+        StopEncounter();
+        BossAI::JustDied(killer);
+    }
+
+    void MovementInform(uint32 type, uint32 pointId) override
+    {
+        if (type == POINT_MOTION_TYPE && pointId == POINT_LIFT_OFF)
+            FinishMovingToCenter();
+    }
+
+    void OnSpellCastStateChange(Spell const* spell, bool state, WorldObject* target) override
+    {
+        if ((spell->m_spellInfo->Id == SPELL_SAPPHIRON_ICEBOLT || spell->m_spellInfo->Id == SPELL_ICEBOLT_INIT) &&
+            m_phase != SapphironPhase::Ground)
         {
-            if (Unit* enemy = m_creature->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, nullptr, SELECT_FLAG_PLAYER))
-                summoned->AI()->AttackStart(enemy);
+            m_creature->SetTarget(nullptr);
+            return;
+        }
+        BossAI::OnSpellCastStateChange(spell, state, target);
+    }
+
+    void JustSummoned(Creature* summon) override
+    {
+        if (summon->GetEntry() != NPC_BLIZZARD && summon->GetEntry() != NPC_WING_BUFFET)
+            return;
+
+        if (!IsEncounterActive())
+        {
+            DespawnHazard(*summon);
+            return;
+        }
+
+        if (summon->GetEntry() == NPC_WING_BUFFET)
+        {
+            m_wingBuffets.insert(summon->GetObjectGuid());
+            return;
+        }
+
+        summon->SetCanEnterCombat(false);
+        if (UnitAI* ai = summon->AI())
+            ai->SetReactState(REACT_PASSIVE);
+
+        if (m_blizzards.insert(summon->GetObjectGuid()).second)
+        {
+            DriftBlizzard(*summon, GetRoomPlayers());
+            ResetIfNotStarted(SAPPHIRON_DRIFT_BLIZZARDS, 8s);
         }
     }
 
-    void MovementInform(uint32 type, uint32 /*pointId*/) override
+    void SummonedCreatureDespawn(Creature* summon) override
     {
-        if (type == POINT_MOTION_TYPE && m_phase == PHASE_LIFT_OFF)
-        {
-            // Summon the Wing Buffet NPC and cast the triggered aura to despawn it
-            if (DoCastSpellIfCan(m_creature, SPELL_SUMMON_WING_BUFFET) == CAST_OK)
-                DoCastSpellIfCan(m_creature, SPELL_DESPAWN_WING_BUFFET);
+        m_blizzards.erase(summon->GetObjectGuid());
+        m_wingBuffets.erase(summon->GetObjectGuid());
+    }
 
-            // Actual take off
-            m_creature->HandleEmote(EMOTE_ONESHOT_LIFTOFF);
-            m_creature->SetHover(true);
-            m_creature->CastSpell(nullptr, SPELL_DRAGON_HOVER, TRIGGERED_OLD_TRIGGERED);
-            m_creature->SetSpellList(SPELLSET_AIR);
+    void JustSummoned(GameObject* go) override
+    {
+        if (go->GetEntry() != GO_ICE_BLOCK || !m_iceBlockOwner)
+            return;
+
+        go->SetGoState(GO_STATE_READY);
+        go->SetRespawnTime(IceBlockLifetime);
+        m_iceBlocks.emplace(m_iceBlockOwner, go->GetObjectGuid());
+    }
+
+    void SpellHitTarget(Unit* target, SpellEntry const* spell, SpellMissInfo miss) override
+    {
+        if (spell->Id == SPELL_SAPPHIRON_FROST_AURA_DAMAGE && miss == SPELL_MISS_NONE &&
+            target->GetSpellAuraHolder(spell->Id, m_creature->GetObjectGuid()))
+            m_frostAuraTargets.insert(target->GetObjectGuid());
+    }
+
+    bool IsEncounterActive() const
+    {
+        return m_instance && m_instance->GetData(TYPE_SAPPHIRON) == IN_PROGRESS &&
+            m_creature->IsAlive() && m_creature->IsInCombat();
+    }
+
+    uint64 GetAirRound() const { return m_airRound; }
+
+    void LaunchIcebolt()
+    {
+        if (m_phase != SapphironPhase::Air || !IsEncounterActive() || m_iceboltAttempts >= MaxIcebolts)
+            return;
+
+        auto players = GetRoomPlayers();
+        players.erase(std::remove_if(players.begin(), players.end(), [this](Player const* player)
+        {
+            return m_iceboltExcluded.count(player->GetObjectGuid()) || player->HasAura(SPELL_SAPPHIRON_ICEBOLT);
+        }), players.end());
+
+        if (players.empty())
+        {
+            DisableTimer(SAPPHIRON_ICEBOLT);
+            CastBreath();
+            return;
+        }
+
+        Player* target = players[urand(0, static_cast<uint32>(players.size() - 1))];
+        m_iceboltExcluded.insert(target->GetObjectGuid());
+        ++m_iceboltAttempts;
+        m_creature->CastSpell(target, SPELL_SAPPHIRON_ICEBOLT, TRIGGERED_OLD_TRIGGERED);
+        // The primer takes two seconds. Let the previous missile's splash resolve before the next selection.
+        ResetTimer(SAPPHIRON_ICEBOLT, m_iceboltAttempts == MaxIcebolts ? IceboltTravelGrace : 1500ms);
+    }
+
+    void RecordIceboltHit(Unit const& target, uint64 round)
+    {
+        if (m_phase == SapphironPhase::Air && IsEncounterActive() && round == m_airRound && target.IsPlayer())
+            m_iceboltExcluded.insert(target.GetObjectGuid());
+    }
+
+    void CreateIceBlock(Unit& target, uint64 round)
+    {
+        if (m_phase != SapphironPhase::Air || !IsEncounterActive() || round != m_airRound || !target.IsPlayer() ||
+            !target.IsAlive() || m_iceBlocks.count(target.GetObjectGuid()) ||
+            !target.GetSpellAuraHolder(SPELL_SAPPHIRON_ICEBOLT, m_creature->GetObjectGuid()))
+            return;
+
+        m_iceBlockOwner = target.GetObjectGuid();
+        target.CastSpell(target.GetPositionX(), target.GetPositionY(), target.GetPositionZ(),
+            SPELL_ICEBLOCK_SUMMON, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, m_creature->GetObjectGuid());
+        m_iceBlockOwner = ObjectGuid();
+
+        if (!m_iceBlocks.count(target.GetObjectGuid()))
+        {
+            target.RemoveAurasByCasterSpell(SPELL_SAPPHIRON_ICEBOLT, m_creature->GetObjectGuid());
+            return;
+        }
+
+        target.CastSpell(&target, SPELL_SAPPHIRON_ICEBOLT_IMMUNITY, TRIGGERED_OLD_TRIGGERED);
+        ExtendIceAura(target, SPELL_SAPPHIRON_ICEBOLT, m_creature->GetObjectGuid());
+        ExtendIceAura(target, SPELL_SAPPHIRON_ICEBOLT_IMMUNITY, target.GetObjectGuid());
+    }
+
+    bool CanHitWithBreath(Unit const& target, bool entrance) const
+    {
+        if (m_phase != SapphironPhase::Breathing || !IsEncounterActive() || !IsSapphironTarget(target) ||
+            IsInSapphironRoom(target) == entrance || target.HasAura(SPELL_VANISH_PURGE))
+            return false;
+
+        if (entrance)
+            return true;
+
+        for (auto const& [player, blockGuid] : m_iceBlocks)
+        {
+            GameObject* block = m_creature->GetMap()->GetGameObject(blockGuid);
+            if (block && block->IsInWorld() && block->IsCollisionEnabled() &&
+                (player == target.GetObjectGuid() || IceBlockShields(*block, target)))
+                return false;
+        }
+        return true;
+    }
+
+    void FinishBreath()
+    {
+        if (m_phase != SapphironPhase::Breathing || !IsEncounterActive())
+            return;
+
+        m_creature->CastSpell(nullptr, SPELL_FROST_BREATH_ENTRANCE, TRIGGERED_OLD_TRIGGERED);
+        BeginLanding();
+    }
+
+    void RefreshFrostAura()
+    {
+        for (auto itr = m_frostAuraTargets.begin(); itr != m_frostAuraTargets.end();)
+        {
+            Unit* target = m_creature->GetMap()->GetUnit(*itr);
+            SpellAuraHolder* holder = target ? target->GetSpellAuraHolder(
+                SPELL_SAPPHIRON_FROST_AURA_DAMAGE, m_creature->GetObjectGuid()) : nullptr;
+            if (!holder || !target->IsAlive())
+            {
+                itr = m_frostAuraTargets.erase(itr);
+                continue;
+            }
+
+            if (IsInSapphironRoom(*target))
+            {
+                // Refresh the holder without resetting its two-second damage timer.
+                holder->SetAuraDuration(holder->GetAuraMaxDuration());
+                holder->UpdateAuraDuration();
+            }
+            ++itr;
         }
     }
 
-    void HandleLandingPhase()
+private:
+    std::vector<Player*> GetRoomPlayers() const
     {
+        std::vector<Player*> players;
+        for (auto const& reference : m_creature->GetMap()->GetPlayers())
+            if (Player* player = reference.getSource(); player && player->IsAlive() &&
+                !player->IsGameMaster() && IsInSapphironRoom(*player))
+                players.push_back(player);
+        return players;
+    }
+
+    void Berserk()
+    {
+        if (!IsEncounterActive())
+            return;
+
+        if (DoCastSpellIfCan(nullptr, SPELL_BERSERK, CAST_TRIGGERED) == CAST_OK)
+            DoBroadcastText(EMOTE_GENERIC_ENRAGED, m_creature);
+        else
+            ResetTimer(SAPPHIRON_BERSERK, 1s);
+    }
+
+    void CheckRoom()
+    {
+        if (!IsEncounterActive())
+            return;
+
+        bool const onFloor = m_phase == SapphironPhase::Ground || m_phase == SapphironPhase::MovingToCenter;
+        if ((onFloor && !IsInSapphironRoom(*m_creature)) || GetRoomPlayers().empty())
+            EnterEvadeMode();
+        else
+            ResetTimer(SAPPHIRON_CHECK_ROOM, 1s);
+    }
+
+    void MoveToTakeoffPoint()
+    {
+        if (m_phase != SapphironPhase::Ground || !IsEncounterActive() || m_creature->GetHealthPercent() <= 10.f)
+            return;
+
+        m_phase = SapphironPhase::MovingToCenter;
+        m_creature->SetSpellList(0);
+        m_creature->InterruptNonMeleeSpells(false);
+        m_creature->AttackStop();
+        m_creature->SetTarget(nullptr);
+        SetCombatMovement(false);
+        SetMeleeEnabled(false);
+        SetCombatScriptStatus(true);
+        StopTargeting(true);
+        m_creature->GetMotionMaster()->MovePoint(POINT_LIFT_OFF, LiftOffX, LiftOffY, LiftOffZ);
+        ResetTimer(SAPPHIRON_REACH_CENTER, 10s);
+    }
+
+    void FinishMovingToCenter()
+    {
+        if (m_phase != SapphironPhase::MovingToCenter || !IsEncounterActive())
+            return;
+
+        DisableTimer(SAPPHIRON_REACH_CENTER);
+        if (!m_creature->IsWithinDist2d(LiftOffX, LiftOffY, 2.5f) ||
+            std::abs(m_creature->GetPositionZ() - LiftOffZ) > 3.f || m_creature->GetHealthPercent() <= 10.f)
+        {
+            ReturnToGround();
+            if (m_creature->GetHealthPercent() > 10.f)
+                ResetTimer(SAPPHIRON_TAKEOFF, 10s);
+            return;
+        }
+
+        m_phase = SapphironPhase::Air;
+        ++m_airRound;
+        m_iceboltAttempts = 0;
+        m_iceboltExcluded.clear();
+        SetDeathPrevention(true);
+        DoCastSpellIfCan(m_creature, SPELL_SUMMON_WING_BUFFET, CAST_TRIGGERED);
+        m_creature->HandleEmote(EMOTE_ONESHOT_LIFTOFF);
+        m_creature->SetHover(true);
+        m_creature->CastSpell(nullptr, SPELL_DRAGON_HOVER, TRIGGERED_OLD_TRIGGERED);
+        ResetTimer(SAPPHIRON_ICEBOLT, 2s);
+        ResetTimer(SAPPHIRON_AIR_TIMEOUT, 30s);
+    }
+
+    void PrepareIcebolt()
+    {
+        if (m_phase != SapphironPhase::Air || !IsEncounterActive())
+            return;
+
+        if (m_iceboltAttempts >= MaxIcebolts)
+        {
+            CastBreath();
+            return;
+        }
+
+        // A cancelled primer or a failed launch leaves this retry armed.
+        ResetTimer(SAPPHIRON_ICEBOLT, 3s);
+        DoCastSpellIfCan(nullptr, SPELL_ICEBOLT_INIT);
+    }
+
+    void CastBreath()
+    {
+        if ((m_phase != SapphironPhase::Air && m_phase != SapphironPhase::Breathing) || !IsEncounterActive())
+            return;
+
+        if (m_phase == SapphironPhase::Air)
+        {
+            DisableTimer(SAPPHIRON_ICEBOLT);
+            m_phase = SapphironPhase::Breathing;
+            DespawnHazards(m_wingBuffets);
+            ResetTimer(SAPPHIRON_AIR_TIMEOUT, 25s);
+        }
+        if (DoCastSpellIfCan(nullptr, SPELL_FROST_BREATH) == CAST_OK)
+        {
+            m_creature->CastSpell(nullptr, SPELL_FROST_BREATH_VISUAL, TRIGGERED_OLD_TRIGGERED);
+            DoBroadcastText(EMOTE_BREATH, m_creature);
+            ResetTimer(SAPPHIRON_BREATH_RETRY, 9s);
+        }
+        else
+            ResetTimer(SAPPHIRON_BREATH_RETRY, 1s);
+    }
+
+    void RecoverAirPhase()
+    {
+        if (!IsEncounterActive())
+            return;
+
+        if (m_phase == SapphironPhase::Air)
+            CastBreath();
+        else if (m_phase == SapphironPhase::Breathing)
+        {
+            m_creature->InterruptNonMeleeSpells(false);
+            BeginLanding();
+        }
+    }
+
+    void BeginLanding()
+    {
+        ClearIceBlocks();
+        DisableTimer(SAPPHIRON_BREATH_RETRY);
+        DisableTimer(SAPPHIRON_AIR_TIMEOUT);
+        m_phase = SapphironPhase::Landing;
         m_creature->HandleEmote(EMOTE_ONESHOT_LAND);
-        ResetTimer(SAPPHIRON_GROUND_PHASE, 2u * IN_MILLISECONDS);
+        ResetTimer(SAPPHIRON_LAND, 2s);
     }
 
-    void HandleGroundPhase()
+    void ReturnToGround()
     {
-        m_phase = PHASE_GROUND;
+        if ((m_phase != SapphironPhase::Landing && m_phase != SapphironPhase::MovingToCenter) || !IsEncounterActive())
+            return;
+
+        RestoreGroundState();
         m_creature->SetSpellList(SPELLSET_GROUND);
+        m_creature->GetMotionMaster()->Clear(false);
+        m_creature->SelectHostileTarget();
+        if (m_creature->GetHealthPercent() > 10.f)
+            ResetTimer(SAPPHIRON_TAKEOFF, 67s);
+    }
+
+    void RestoreGroundState()
+    {
+        m_phase = SapphironPhase::Ground;
         SetDeathPrevention(false);
         SetCombatMovement(true);
         SetMeleeEnabled(true);
+        SetCombatScriptStatus(false);
         StopTargeting(false);
         m_creature->RemoveAurasDueToSpell(SPELL_DRAGON_HOVER);
         m_creature->SetHover(false);
-        m_creature->GetMotionMaster()->Clear(false);
-        m_creature->GetMotionMaster()->MoveChase(m_creature->GetVictim());
-
-        ResetCombatAction(SAPPHIRON_AIR_PHASE, GetSubsequentActionTimer(SAPPHIRON_AIR_PHASE));
     }
 
-    void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
+    void ClearIceBlocks()
     {
-        if (spellInfo->Id == SPELL_FROST_BREATH)
+        for (auto const& [playerGuid, goGuid] : m_iceBlocks)
         {
-            DoCastSpellIfCan(nullptr, SPELL_FROST_BREATH_DUMMY, CAST_TRIGGERED);
-            DoBroadcastText(EMOTE_BREATH, m_creature);
-        }
-    }
-
-    void ExecuteAction(uint32 action) override
-    {
-        switch(action)
-        {
-            case SAPPHIRON_BERSERK:
+            if (GameObject* go = m_creature->GetMap()->GetGameObject(goGuid))
+                go->Delete();
+            if (Unit* player = m_creature->GetMap()->GetUnit(playerGuid))
             {
-                if (DoCastSpellIfCan(nullptr, SPELL_BESERK) == CAST_OK)
-                {
-                    DoBroadcastText(EMOTE_GENERIC_ENRAGED, m_creature);
-                    DisableCombatAction(action);
-                }
-                return;
-            }
-            case SAPPHIRON_AIR_PHASE:
-            {
-                if (m_creature->GetHealthPercent() > 10.f)
-                {
-                    m_phase = PHASE_LIFT_OFF;
-                    SetDeathPrevention(true);
-                    m_creature->InterruptNonMeleeSpells(false);
-                    SetCombatMovement(false);
-                    SetMeleeEnabled(false);
-                    StopTargeting(true);
-                    m_creature->GetMotionMaster()->MovePoint(1, aLiftOffPosition[0], aLiftOffPosition[1], aLiftOffPosition[2]);
-                    DisableCombatAction(action);
-                }
-                break;
+                player->RemoveAurasByCasterSpell(SPELL_SAPPHIRON_ICEBOLT, m_creature->GetObjectGuid());
+                player->RemoveAurasByCasterSpell(SPELL_SAPPHIRON_ICEBOLT_IMMUNITY, playerGuid);
             }
         }
+        m_iceBlocks.clear();
+        m_iceboltExcluded.clear();
+        m_iceBlockOwner = ObjectGuid();
     }
+
+    static void DespawnHazard(Creature& creature)
+    {
+        creature.RemoveAllDynObjects();
+        if (creature.IsTemporarySummon())
+            static_cast<TemporarySpawn&>(creature).UnSummon();
+        else
+            creature.ForcedDespawn();
+    }
+
+    void DespawnHazards(GuidSet& tracked)
+    {
+        GuidSet hazards;
+        hazards.swap(tracked);
+        for (ObjectGuid guid : hazards)
+            if (Creature* hazard = m_creature->GetMap()->GetCreature(guid))
+                DespawnHazard(*hazard);
+    }
+
+    static void DriftBlizzard(Creature& blizzard, std::vector<Player*> const& players)
+    {
+        std::vector<Player*> destinations;
+        for (Player* player : players)
+            if (!blizzard.IsWithinDistInMap(player, 10.f))
+                destinations.push_back(player);
+
+        if (destinations.empty())
+        {
+            if (blizzard.GetPositionY() > -5315.0f && blizzard.GetPositionY() < -5163.0f &&
+                blizzard.IsWithinDist2d(LiftOffX, LiftOffY, 100.0f))
+                blizzard.GetMotionMaster()->MoveRandomAroundPoint(blizzard.GetPositionX(), blizzard.GetPositionY(), blizzard.GetPositionZ(), 4.0f);
+            else
+                blizzard.GetMotionMaster()->MovePoint(POINT_BLIZZARD_DRIFT, LiftOffX, LiftOffY, LiftOffZ, FORCED_MOVEMENT_WALK);
+            return;
+        }
+
+        Player* target = destinations[urand(0, static_cast<uint32>(destinations.size() - 1))];
+        blizzard.GetMotionMaster()->MovePoint(POINT_BLIZZARD_DRIFT, target->GetPositionX(),
+            target->GetPositionY(), target->GetPositionZ(), FORCED_MOVEMENT_WALK);
+    }
+
+    void DriftBlizzards()
+    {
+        if (!IsEncounterActive() || m_blizzards.empty())
+            return;
+
+        auto const players = GetRoomPlayers();
+        for (auto itr = m_blizzards.begin(); itr != m_blizzards.end();)
+        {
+            if (Creature* blizzard = m_creature->GetMap()->GetCreature(*itr); blizzard && blizzard->IsInWorld() && blizzard->IsAlive())
+            {
+                DriftBlizzard(*blizzard, players);
+                ++itr;
+            }
+            else
+                itr = m_blizzards.erase(itr);
+        }
+
+        if (!m_blizzards.empty())
+            ResetTimer(SAPPHIRON_DRIFT_BLIZZARDS, RandomTimer(8s, 10s));
+    }
+
+    void StopEncounter()
+    {
+        for (uint32 timer : {SAPPHIRON_BERSERK, SAPPHIRON_TAKEOFF, SAPPHIRON_REACH_CENTER, SAPPHIRON_ICEBOLT,
+            SAPPHIRON_BREATH_RETRY, SAPPHIRON_AIR_TIMEOUT, SAPPHIRON_LAND, SAPPHIRON_CHECK_ROOM, SAPPHIRON_DRIFT_BLIZZARDS})
+            DisableTimer(timer);
+
+        ++m_airRound;
+        m_creature->SetSpellList(0);
+        m_creature->InterruptNonMeleeSpells(false);
+        m_creature->RemoveAurasDueToSpell(SPELL_FROST_AURA);
+        RestoreGroundState();
+        ClearIceBlocks();
+        DespawnHazards(m_wingBuffets);
+        DespawnHazards(m_blizzards);
+        for (ObjectGuid guid : m_frostAuraTargets)
+            if (Unit* target = m_creature->GetMap()->GetUnit(guid))
+                target->RemoveAurasByCasterSpell(SPELL_SAPPHIRON_FROST_AURA_DAMAGE, m_creature->GetObjectGuid());
+        m_frostAuraTargets.clear();
+    }
+
+    InstanceData* const m_instance;
+    SapphironPhase m_phase = SapphironPhase::Ground;
+    uint64 m_airRound = 0;
+    uint32 m_iceboltAttempts = 0;
+    ObjectGuid m_iceBlockOwner;
+    GuidSet m_iceboltExcluded;
+    std::map<ObjectGuid, ObjectGuid> m_iceBlocks;
+    GuidSet m_wingBuffets;
+    GuidSet m_blizzards;
+    GuidSet m_frostAuraTargets;
 };
 
-bool GOUse_go_sapphiron_birth(Player* /*player*/, GameObject* go)
+static boss_sapphironAI* GetSapphironAI(Unit* unit)
 {
-    ScriptedInstance* instance = (ScriptedInstance*)go->GetInstanceData();
+    return unit ? dynamic_cast<boss_sapphironAI*>(unit->AI()) : nullptr;
+}
 
-    if (!instance)
+bool GOUse_go_sapphiron_birth(Player* player, GameObject* go)
+{
+    InstanceData* instance = go->GetInstanceData();
+    if (!player || !player->IsAlive() || player->IsGameMaster() || !instance || instance->GetData(TYPE_SAPPHIRON) != NOT_STARTED)
         return true;
 
-    if (instance->GetData(TYPE_SAPPHIRON) != NOT_STARTED)
-        return true;
-
-    // If already summoned return (safety check)
-    if (instance->GetSingleCreatureFromStorage(NPC_SAPPHIRON, true))
-        return true;
-
-    // Set data to special and allow the Go animation to proceed
     instance->SetData(TYPE_SAPPHIRON, SPECIAL);
     return false;
 }
 
-// 28522 - Icebolt
-struct IceBolt : public SpellScript
+// 28526 - Untargeted Icebolt primer.
+struct SapphironIceboltPrimer : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
+    void OnSuccessfulFinish(Spell* spell) const override
     {
-        if (Unit* caster = spell->GetCaster())
-        {
-            if (Unit* target = caster->SelectAttackingTarget(ATTACKING_TARGET_RANDOM, 0, SPELL_ICEBOLT, SELECT_FLAG_PLAYER | SELECT_FLAG_NOT_AURA))
-                caster->CastSpell(target, SPELL_ICEBOLT, TRIGGERED_NONE); // Icebolt
-
-            boss_sapphironAI* boss_ai = dynamic_cast<boss_sapphironAI*>(caster->AI());
-            if (!boss_ai)
-                return;
-
-            if (boss_ai->m_iceboltCount >= 5u)
-            {
-                caster->CastSpell(nullptr, SPELL_FROST_BREATH_DUMMY, TRIGGERED_IGNORE_COOLDOWNS | TRIGGERED_IGNORE_CURRENT_CASTED_SPELL | TRIGGERED_IGNORE_GCD);
-                caster->CastSpell(nullptr, SPELL_FROST_BREATH, TRIGGERED_IGNORE_COOLDOWNS | TRIGGERED_IGNORE_GCD);
-                DoBroadcastText(EMOTE_BREATH, caster);
-                static_cast<Creature*>(caster)->SetSpellList(SPELLSET_NULL);
-                boss_ai->ResetCombatAction(SAPPHIRON_LANDING_PHASE, 10s);
-            }
-
-            boss_ai->m_iceboltCount += 1;
-        }
+        if (auto* ai = GetSapphironAI(spell->GetCaster()))
+            ai->LaunchIcebolt();
     }
 };
 
-// 28526 - Icebolt
-struct PeriodicIceBolt : public AuraScript
+// 28522 - Icebolt projectile. Only the primary target becomes a tomb.
+struct SapphironIcebolt : public SpellScript
 {
-    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
+    void OnInit(Spell* spell) const override
     {
-        if (Unit* target =  aura->GetTarget())
-        {
-            if (target->IsAlive() && !target->HasAura(SPELL_ICEBOLT_IMMUNITY))
-            {
-                target->CastSpell(target, SPELL_ICEBOLT_IMMUNITY, TRIGGERED_OLD_TRIGGERED);     // Icebolt which causes immunity to frost dmg
-                data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_ICEBLOCK_SUMMON); // Summon Ice Block
-            }
-        }
+        if (auto* ai = GetSapphironAI(spell->GetCaster()))
+            spell->SetScriptValue(ai->GetAirRound());
     }
-};
 
-// 28560 - Summon Blizzard
-struct SummonBlizzard : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
-    {
-        if (Unit* unitTarget = spell->GetUnitTarget())
-            unitTarget->CastSpell(unitTarget, SPELL_SUMMON_BLIZZARD, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, spell->GetCaster()->GetObjectGuid());
-    }
-};
-
-// 30132 - Despawn Ice Block
-struct DespawnIceBlock : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
-    {
-        if (Unit* unitTarget = spell->GetUnitTarget())
-        {
-            if (unitTarget->GetTypeId() == TYPEID_PLAYER)
-            {
-                unitTarget->RemoveAurasDueToSpell(SPELL_ICEBOLT_IMMUNITY);                          // Icebolt immunity spell
-                unitTarget->RemoveAurasDueToSpell(SPELL_ICEBOLT);                                   // Icebolt stun/damage spell
-                unitTarget->CastSpell(nullptr, SPELL_DESPAWN_ICEBLOCK_GO, TRIGGERED_OLD_TRIGGERED); // Despawn Ice Block (targets Ice Block GOs)
-            }
-        }
-    }
-};
-
-// 29330 - Sapphiron's Wing Buffet Despawn
-struct SapphironsWingBuffetDespawn : public AuraScript
-{
-    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
-    {
-        if (Unit* target =  aura->GetTarget())
-            data.spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(SPELL_DESPAWN_BUFFET_EFFECT); // Despawn Ice Block
-    }
-};
-
-// 29336 - Despawn Buffet
-struct DespawnBuffet : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
+    void OnHit(Spell* spell, SpellMissInfo miss) const override
     {
         Unit* target = spell->GetUnitTarget();
-        if (target && target->IsCreature())
-            static_cast<Creature*>(target)->ForcedDespawn();
+        if (miss == SPELL_MISS_NONE && spell->GetTotalTargetDamage() && target &&
+            target->GetObjectGuid() != spell->m_targets.getUnitTargetGuid())
+            if (auto* ai = GetSapphironAI(spell->GetCaster()))
+                ai->RecordIceboltHit(*target, spell->GetScriptValue());
     }
+
+    void OnAfterHit(Spell* spell) const override
+    {
+        Unit* target = spell->GetUnitTarget();
+        if (target && target->GetObjectGuid() == spell->m_targets.getUnitTargetGuid())
+            if (auto* ai = GetSapphironAI(spell->GetCaster()))
+                ai->CreateIceBlock(*target, spell->GetScriptValue());
+    }
+};
+
+// 28524 - Frost Breath. Resolve the entrance spell and remove the tombs after the damage hits.
+struct SapphironFrostBreath : public SpellScript
+{
+    void OnInit(Spell* spell) const override
+    {
+        spell->SetEffectSkipMask((1u << EFFECT_INDEX_1) | (1u << EFFECT_INDEX_2));
+    }
+
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex) const override
+    {
+        auto* ai = GetSapphironAI(spell->GetCaster());
+        return ai && ai->CanHitWithBreath(*target, false);
+    }
+
+    void OnSuccessfulFinish(Spell* spell) const override
+    {
+        if (auto* ai = GetSapphironAI(spell->GetCaster()))
+            ai->FinishBreath();
+    }
+};
+
+// 29318 - The separate explosion at the entrance to Sapphiron's chamber.
+struct SapphironEntranceBreath : public SpellScript
+{
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex) const override
+    {
+        auto* ai = GetSapphironAI(spell->GetCaster());
+        return ai && ai->CanHitWithBreath(*target, true);
+    }
+};
+
+// 28529 - The boss refreshes the player auras without replacing them.
+struct SapphironFrostAura : public AuraScript
+{
+    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& data) const override
+    {
+        if (auto* ai = GetSapphironAI(aura->GetTarget()); ai && ai->IsEncounterActive())
+            ai->RefreshFrostAura();
+        else
+            data.spellInfo = nullptr;
+    }
+};
+
+// 28531 - Stable periodic damage for each living target in the chamber.
+struct SapphironFrostAuraDamage : public SpellScript
+{
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex) const override
+    {
+        return IsSapphironTarget(*target) && IsInSapphironRoom(*target) &&
+            !target->GetSpellAuraHolder(SPELL_SAPPHIRON_FROST_AURA_DAMAGE, spell->GetCaster()->GetObjectGuid());
+    }
+};
+
+// Life Drain and Blizzard select living players in the chamber.
+struct SapphironPlayerTarget : public SpellScript
+{
+    bool OnCheckTarget(Spell const*, Unit* target, SpellEffectIndex) const override
+    {
+        return target->IsPlayer() && IsSapphironTarget(*target) && IsInSapphironRoom(*target);
+    }
+};
+
+// 28560 - The summoned creature pulses Chill as it moves.
+struct SummonBlizzard : public SapphironPlayerTarget
+{
+    void OnEffectExecute(Spell* spell, SpellEffectIndex) const override
+    {
+        if (Unit* target = spell->GetUnitTarget())
+            target->CastSpell(target, SPELL_SUMMON_BLIZZARD, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, spell->GetCaster()->GetObjectGuid());
+    }
+};
+
+// 28547 - The ground object plays the Blizzard visual. The same cast applies damage and slow.
+struct SapphironBlizzardVisual : public AuraScript
+{
+    bool OnPersistentAreaAuraCheckTarget(DynamicObject*, Unit*) const override { return false; }
 };
 
 void AddSC_boss_sapphiron()
 {
-    Script* newScript = new Script;
-    newScript->Name = "boss_sapphiron";
-    newScript->GetAI = &GetNewAIInstance<boss_sapphironAI>;
-    newScript->RegisterSelf();
+    Script* script = new Script;
+    script->Name = "boss_sapphiron";
+    script->GetAI = &GetNewAIInstance<boss_sapphironAI>;
+    script->RegisterSelf();
 
-    newScript = new Script;
-    newScript->Name = "go_sapphiron_birth";
-    newScript->pGOUse = &GOUse_go_sapphiron_birth;
-    newScript->RegisterSelf();
+    script = new Script;
+    script->Name = "go_sapphiron_birth";
+    script->pGOUse = &GOUse_go_sapphiron_birth;
+    script->RegisterSelf();
 
-    RegisterSpellScript<PeriodicIceBolt>("spell_sapphiron_icebolt_aura");
-    RegisterSpellScript<IceBolt>("spell_sapphiron_icebolt");
+    RegisterSpellScript<SapphironIceboltPrimer>("spell_sapphiron_icebolt_primer");
+    RegisterSpellScript<SapphironIcebolt>("spell_sapphiron_icebolt");
+    RegisterSpellScript<SapphironFrostBreath>("spell_sapphiron_frost_breath");
+    RegisterSpellScript<SapphironEntranceBreath>("spell_sapphiron_entrance_breath");
+    RegisterSpellScript<SapphironFrostAura>("spell_sapphiron_frost_aura");
+    RegisterSpellScript<SapphironFrostAuraDamage>("spell_sapphiron_frost_aura_damage");
+    RegisterSpellScript<SapphironPlayerTarget>("spell_sapphiron_life_drain");
+    RegisterSpellScript<SapphironBlizzardVisual>("spell_sapphiron_blizzard_visual");
     RegisterSpellScript<SummonBlizzard>("spell_sapphiron_blizzard");
-    RegisterSpellScript<DespawnIceBlock>("spell_sapphiron_iceblock");
-    RegisterSpellScript<SapphironsWingBuffetDespawn>("spell_sapphiron_despawn_buffet");
-    RegisterSpellScript<DespawnBuffet>("spell_despawn_buffet");
 }

@@ -209,6 +209,11 @@ enum
 
     SPELL_DARK_CHANNELING       = 21157,
     SPELL_MUTATING_INJECTION    = 28169,
+    SPELL_SAPPHIRON_ICEBOLT          = 28522,
+    SPELL_SAPPHIRON_FROST_AURA_DAMAGE = 28531,
+    SPELL_SAPPHIRON_LIFE_DRAIN        = 28542,
+    SPELL_SAPPHIRON_BLIZZARD_CHILL    = 28547,
+    SPELL_SAPPHIRON_ICEBOLT_IMMUNITY  = 31800,
     SPELL_THADDIUS_POSITIVE_CHARGE      = 28059,
     SPELL_THADDIUS_NEGATIVE_CHARGE      = 28084,
     SPELL_THADDIUS_POSITIVE_CHARGE_BUFF = 29659,
@@ -354,6 +359,8 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
     private:
         void UpdateHorsemenDoor();
         void UpdateGluthDoors();
+        void UpdateSapphironDoor();
+        void UpdateSapphironSpawn(Player* player);
         void ResetThaddiusEncounter();
         void HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell);
         void ResetHorsemen();
