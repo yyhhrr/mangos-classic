@@ -57,328 +57,152 @@ enum
     SAY_ZELI_SLAY           = 13099,
     SAY_ZELI_DEATH          = 13098,
 
-    // ***** Spells *****
-    // all horsemen
-    SPELL_SHIELDWALL        = 29061,
-
-    // lady blaumeux
+    SPELL_SHIELD_WALL       = 29061,
+    SPELL_RIGHTEOUS_FIRE    = 28881,
+    SPELL_MARK_DAMAGE       = 28836,
     SPELL_MARK_OF_BLAUMEUX  = 28833,
-    SPELL_VOID_ZONE         = 28863,
-    SPELL_SPIRIT_BLAUMEUX   = 28931,
-
-    // highlord mograine
     SPELL_MARK_OF_MOGRAINE  = 28834,
-    SPELL_RIGHTEOUS_FIRE    = 28882,
-    SPELL_SPIRIT_MOGRAINE   = 28928,
-
-    // thane korthazz
     SPELL_MARK_OF_KORTHAZZ  = 28832,
-    SPELL_METEOR            = 28884,
-    SPELL_SPIRIT_KORTHAZZ   = 28932,
-
-    // sir zeliek
     SPELL_MARK_OF_ZELIEK    = 28835,
-    SPELL_HOLY_WRATH        = 28883,
-    SPELL_SPIRIT_ZELIEK     = 28934,
 
-    INDEX_BLAUMEUX          = 0,
-    INDEX_MORGRAINE         = 1,
-    INDEX_KORTHAZZ          = 2,
-    INDEX_ZELIEK            = 3,
-
-    MAX_MARK_STACKS         = 100,      // Horsemen enrage at this milestone
+    MARK_CASTS_TO_ENRAGE    = 100,
 };
 
-// Texts used during the encounter: they are ordered so we can easily use them in a parent class
-static int32 const aggroSayList[4] = { SAY_BLAU_AGGRO, 0, SAY_KORT_AGGRO, SAY_ZELI_AGGRO };
-static int32 const deathSayList[4] = { SAY_BLAU_DEATH, SAY_MORG_DEATH, SAY_KORT_DEATH, SAY_ZELI_DEATH };
-static int32 const killSayList[4] = { SAY_BLAU_SLAY, 0, SAY_KORT_SLAY, SAY_ZELI_SLAY };
+// The knights can pursue targets through the doorway before reaching the hallway leash.
+static const Position hallwayLeashStart = {2600.15f, -3008.61f, 0.0f, 0.0f};
+static const Position hallwayLeashEnd = {2579.34f, -3029.44f, 0.0f, 0.0f};
 
-// Spells used during the encounter: they are ordered so we can easily use them in a parent class
-static uint32 const spiritSpellList[4] = { SPELL_SPIRIT_BLAUMEUX, SPELL_SPIRIT_MOGRAINE, SPELL_SPIRIT_KORTHAZZ, SPELL_SPIRIT_ZELIEK };
-static uint32 const markSpellList[4] = { SPELL_MARK_OF_BLAUMEUX, SPELL_MARK_OF_MOGRAINE, SPELL_MARK_OF_KORTHAZZ, SPELL_MARK_OF_ZELIEK };
-
-// Coordinates at the entrance of the Four Horsemen room. Beyond these, the Horsemen reset (leashing)
-static const Position resetCoords[3] =
+enum HorsemanActions
 {
-        {2577.3f, -3024.0f, 0.0, 0.0},
-        {2585.9f, -3015.1f, 0.0, 0.0},
-        {2594.6f, -3006.7f, 0.0, 0.0}
+    HORSEMAN_SHIELD_WALL,
+    HORSEMAN_SPECIAL_TEXT,
+    HORSEMAN_ACTIONS_MAX,
 };
 
-enum BlaumeuxActions
+struct boss_horsemanAI : public BossAI
 {
-    BLAUMEUX_SHIELD_WALL_50,
-    BLAUMEUX_SHIELD_WALL_20,
-    BLAUMEUX_ENRAGE,
-    BLAUMEUX_SPECIAL,
-    BLAUMEUX_ACTIONS_MAX,
-};
-
-struct boss_lady_blaumeuxAI : public BossAI
-{
-    boss_lady_blaumeuxAI(Creature* creature) : BossAI(creature, BLAUMEUX_ACTIONS_MAX)
+    boss_horsemanAI(Creature* creature, uint32 markSpell, int32 specialText)
+        : BossAI(creature, HORSEMAN_ACTIONS_MAX), m_markSpell(markSpell), m_specialText(specialText)
     {
-        SetDataType(TYPE_FOUR_HORSEMEN);
-        AddOnKillText(SAY_BLAU_SLAY);
-        AddOnDeathText(SAY_BLAU_DEATH);
-        AddOnAggroText(SAY_BLAU_AGGRO);
-        AddCombatAction(BLAUMEUX_SPECIAL, 5s, 120s);
-        AddCombatAction(BLAUMEUX_ENRAGE, 20min);
-        AddTimerlessCombatAction(BLAUMEUX_SHIELD_WALL_50, true);
-        AddTimerlessCombatAction(BLAUMEUX_SHIELD_WALL_20, true);
-        m_creature->GetCombatManager().SetLeashingCheck([&](Unit*, float x, float y, float /*z*/)
+        AddTimerlessCombatAction(HORSEMAN_SHIELD_WALL, true);
+        AddCombatAction(HORSEMAN_SPECIAL_TEXT, 5s, 120s);
+        m_creature->GetCombatManager().SetLeashingCheck([](Unit*, float x, float y, float)
         {
-            return (x > resetCoords[0].x && y < resetCoords[0].y) ||
-                (x > resetCoords[1].x && y < resetCoords[1].y) ||
-                (x > resetCoords[2].x && y < resetCoords[2].y);
+            return (hallwayLeashEnd.x - hallwayLeashStart.x) * (y - hallwayLeashStart.y) >
+                   (hallwayLeashEnd.y - hallwayLeashStart.y) * (x - hallwayLeashStart.x);
         });
     }
-
-    ScriptedInstance* m_instance;
 
     void Reset() override
     {
         BossAI::Reset();
-        m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
+        m_firstShieldWallCast = false;
+        m_marksCast = 0;
+        m_creature->RemoveSpellCooldown(SPELL_SHIELD_WALL);
     }
 
-    void JustDied(Unit* killer) override
+    void Aggro(Unit* who) override
     {
-        BossAI::JustDied(killer);
-        DoCastSpellIfCan(nullptr, SPELL_SPIRIT_BLAUMEUX, CAST_TRIGGERED);
+        BossAI::Aggro(who);
+        if (InstanceData* instance = m_creature->GetInstanceData())
+            instance->SetData(TYPE_FOUR_HORSEMEN, IN_PROGRESS);
+
+        if (m_creature->GetEntry() == NPC_MOGRAINE)
+            DoCastSpellIfCan(m_creature, SPELL_RIGHTEOUS_FIRE, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
+    }
+
+    void EnterEvadeMode() override
+    {
+        // The instance handles group reset after this knight has left combat.
+        CombatAI::EnterEvadeMode();
+    }
+
+    void OnSpellCast(SpellEntry const* spellInfo, Unit* /*target*/) override
+    {
+        if (spellInfo->Id != m_markSpell || m_marksCast >= MARK_CASTS_TO_ENRAGE)
+            return;
+
+        if (++m_marksCast == MARK_CASTS_TO_ENRAGE)
+        {
+            m_creature->RemoveSpellCooldown(m_markSpell);
+            m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList + 1);
+        }
     }
 
     void ExecuteAction(uint32 action) override
     {
-        switch (action)
+        if (action == HORSEMAN_SPECIAL_TEXT)
         {
-            case BLAUMEUX_SHIELD_WALL_50:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case BLAUMEUX_SHIELD_WALL_20:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case BLAUMEUX_SPECIAL:
-            {
-                DoBroadcastText(SAY_BLAU_SPECIAL, m_creature);
-                ResetCombatAction(action, RandomTimer(5s, 120s));
-                break;
-            }
-            case BLAUMEUX_ENRAGE:
-                m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList + 1);
-                DisableCombatAction(action);
-                break;
+            DoBroadcastText(m_specialText, m_creature);
+            ResetCombatAction(action, RandomTimer(5s, 120s));
+            return;
         }
+
+        float const health = m_creature->GetHealthPercent();
+        if (!m_firstShieldWallCast)
+        {
+            if (health > 50.0f || DoCastSpellIfCan(nullptr, SPELL_SHIELD_WALL) != CAST_OK)
+                return;
+
+            m_firstShieldWallCast = true;
+        }
+
+        // Crossing 20% during the first Shield Wall's cooldown consumes the second trigger.
+        if (health <= 20.0f && (!m_creature->IsSpellReady(SPELL_SHIELD_WALL) ||
+                              DoCastSpellIfCan(nullptr, SPELL_SHIELD_WALL) == CAST_OK))
+            DisableCombatAction(HORSEMAN_SHIELD_WALL);
+    }
+
+private:
+    uint32 const m_markSpell;
+    int32 const m_specialText;
+    uint32 m_marksCast = 0;
+    bool m_firstShieldWallCast = false;
+};
+
+struct boss_lady_blaumeuxAI : public boss_horsemanAI
+{
+    boss_lady_blaumeuxAI(Creature* creature) : boss_horsemanAI(creature, SPELL_MARK_OF_BLAUMEUX, SAY_BLAU_SPECIAL)
+    {
+        AddOnAggroText(SAY_BLAU_AGGRO);
+        AddOnKillText(SAY_BLAU_SLAY);
+        AddOnDeathText(SAY_BLAU_DEATH);
     }
 };
 
-enum MograineActions
+struct boss_alexandros_mograineAI : public boss_horsemanAI
 {
-    MOGRAINE_SHIELD_WALL_50,
-    MOGRAINE_SHIELD_WALL_20,
-    MOGRAINE_ENRAGE,
-    MOGRAINE_SPECIAL,
-    MOGRAINE_ACTIONS_MAX,
-};
-
-struct boss_alexandros_mograineAI : public BossAI
-{
-    boss_alexandros_mograineAI(Creature* creature) : BossAI(creature, MOGRAINE_ACTIONS_MAX)
+    boss_alexandros_mograineAI(Creature* creature) : boss_horsemanAI(creature, SPELL_MARK_OF_MOGRAINE, SAY_MORG_SPECIAL)
     {
-        SetDataType(TYPE_FOUR_HORSEMEN);
         AddOnAggroText(SAY_MORG_AGGRO1, SAY_MORG_AGGRO2, SAY_MORG_AGGRO3);
         AddOnKillText(SAY_MORG_SLAY1, SAY_MORG_SLAY2);
         AddOnDeathText(SAY_MORG_DEATH);
-        AddCombatAction(MOGRAINE_SPECIAL, 5s, 120s);
-        AddCombatAction(MOGRAINE_ENRAGE, 20min);
-        AddTimerlessCombatAction(MOGRAINE_SHIELD_WALL_50, true);
-        AddTimerlessCombatAction(MOGRAINE_SHIELD_WALL_20, true);
-        m_creature->GetCombatManager().SetLeashingCheck([&](Unit*, float x, float y, float /*z*/)
-        {
-            return (x > resetCoords[0].x && y < resetCoords[0].y) ||
-                (x > resetCoords[1].x && y < resetCoords[1].y) ||
-                (x > resetCoords[2].x && y < resetCoords[2].y);
-        });
-    }
-
-    void Reset() override
-    {
-        BossAI::Reset();
-        m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        BossAI::JustDied(killer);
-        DoCastSpellIfCan(nullptr, SPELL_SPIRIT_MOGRAINE, CAST_TRIGGERED);
-    }
-
-    void ExecuteAction(uint32 action) override
-    {
-        switch (action)
-        {
-            case MOGRAINE_SHIELD_WALL_50:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case MOGRAINE_SHIELD_WALL_20:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case MOGRAINE_SPECIAL:
-            {
-                DoBroadcastText(SAY_MORG_SPECIAL, m_creature);
-                ResetCombatAction(action, RandomTimer(5s, 120s));
-                break;
-            }
-            case MOGRAINE_ENRAGE:
-                m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList + 1);
-                DisableCombatAction(action);
-                break;
-        }
     }
 };
 
-enum KorthazActions
+struct boss_thane_korthazzAI : public boss_horsemanAI
 {
-    KORTHAZ_SHIELD_WALL_50,
-    KORTHAZ_SHIELD_WALL_20,
-    KORTHAZ_ENRAGE,
-    KORTHAZ_SPECIAL,
-    KORTHAZ_ACTIONS_MAX,
-};
-
-struct boss_thane_korthazzAI : public BossAI
-{
-    boss_thane_korthazzAI(Creature* creature) : BossAI(creature, KORTHAZ_ACTIONS_MAX)
+    boss_thane_korthazzAI(Creature* creature) : boss_horsemanAI(creature, SPELL_MARK_OF_KORTHAZZ, SAY_KORT_SPECIAL)
     {
-        SetDataType(TYPE_FOUR_HORSEMEN);
+        AddOnAggroText(SAY_KORT_AGGRO);
         AddOnKillText(SAY_KORT_SLAY);
         AddOnDeathText(SAY_KORT_DEATH);
-        AddOnAggroText(SAY_KORT_AGGRO);
-        AddCombatAction(KORTHAZ_SPECIAL, 5s, 120s);
-        AddCombatAction(KORTHAZ_ENRAGE, 20min);
-        AddTimerlessCombatAction(KORTHAZ_SHIELD_WALL_50, true);
-        AddTimerlessCombatAction(KORTHAZ_SHIELD_WALL_20, true);
-        m_creature->GetCombatManager().SetLeashingCheck([&](Unit*, float x, float y, float /*z*/)
-        {
-            return (x > resetCoords[0].x && y < resetCoords[0].y) ||
-                (x > resetCoords[1].x && y < resetCoords[1].y) ||
-                (x > resetCoords[2].x && y < resetCoords[2].y);
-        });
-    }
-
-    void Reset() override
-    {
-        BossAI::Reset();
-        m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        BossAI::JustDied(killer);
-        DoCastSpellIfCan(nullptr, SPELL_SPIRIT_KORTHAZZ, CAST_TRIGGERED);
-    }
-
-    void ExecuteAction(uint32 action) override
-    {
-        switch (action)
-        {
-            case KORTHAZ_SHIELD_WALL_50:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case KORTHAZ_SHIELD_WALL_20:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case KORTHAZ_SPECIAL:
-            {
-                DoBroadcastText(SAY_KORT_SPECIAL, m_creature);
-                ResetCombatAction(action, RandomTimer(5s, 120s));
-                break;
-            }
-            case KORTHAZ_ENRAGE:
-                m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList + 1);
-                DisableCombatAction(action);
-                break;
-        }
     }
 };
 
-enum ZeliekActions
+struct boss_sir_zeliekAI : public boss_horsemanAI
 {
-    ZELIEK_SHIELD_WALL_50,
-    ZELIEK_SHIELD_WALL_20,
-    ZELIEK_ENRAGE,
-    ZELIEK_SPECIAL,
-    ZELIEK_ACTIONS_MAX,
-};
-
-struct boss_sir_zeliekAI : public BossAI
-{
-    boss_sir_zeliekAI(Creature* creature) : BossAI(creature, ZELIEK_ACTIONS_MAX)
+    boss_sir_zeliekAI(Creature* creature) : boss_horsemanAI(creature, SPELL_MARK_OF_ZELIEK, SAY_ZELI_SPECIAL)
     {
-        SetDataType(TYPE_FOUR_HORSEMEN);
+        AddOnAggroText(SAY_ZELI_AGGRO);
         AddOnKillText(SAY_ZELI_SLAY);
         AddOnDeathText(SAY_ZELI_DEATH);
-        AddOnAggroText(SAY_ZELI_AGGRO);
-        AddCombatAction(ZELIEK_SPECIAL, 5s, 120s);
-        AddCombatAction(ZELIEK_ENRAGE, 20min);
-        AddTimerlessCombatAction(ZELIEK_SHIELD_WALL_50, true);
-        AddTimerlessCombatAction(ZELIEK_SHIELD_WALL_20, true);
-        m_creature->GetCombatManager().SetLeashingCheck([&](Unit*, float x, float y, float /*z*/)
-        {
-            return (x > resetCoords[0].x && y < resetCoords[0].y) ||
-                (x > resetCoords[1].x && y < resetCoords[1].y) ||
-                (x > resetCoords[2].x && y < resetCoords[2].y);
-        });
-    }
-
-    void Reset() override
-    {
-        BossAI::Reset();
-        m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        BossAI::JustDied(killer);
-        DoCastSpellIfCan(nullptr, SPELL_SPIRIT_ZELIEK, CAST_TRIGGERED);
-    }
-
-    void ExecuteAction(uint32 action) override
-    {
-        switch (action)
-        {
-            case ZELIEK_SHIELD_WALL_50:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case ZELIEK_SHIELD_WALL_20:
-                if (DoCastSpellIfCan(nullptr, SPELL_SHIELDWALL) == CAST_OK)
-                    DisableCombatAction(action);
-                break;
-            case ZELIEK_ENRAGE:
-            {
-                DoBroadcastText(SAY_ZELI_SPECIAL, m_creature);
-                ResetCombatAction(action, RandomTimer(5s, 120s));
-                break;
-            }
-            case ZELIEK_SPECIAL:
-                m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList + 1);
-                DisableCombatAction(action);
-                break;
-        }
     }
 };
 
 // 28832 - Mark of Korth'azz
 // 28833 - Mark of Blaumeux
-// 28834 - Mark of Rivendare
+// 28834 - Mark of Mograine
 // 28835 - Mark of Zeliek
 struct HorsemenMark : public AuraScript
 {
@@ -387,21 +211,26 @@ struct HorsemenMark : public AuraScript
         if (!apply)
             return;
 
+        Unit* caster = aura->GetCaster();
+        if (!caster)
+            return;
+
+        Unit* target = aura->GetTarget();
+        uint32 const entry = caster->GetEntry();
+        if (target->IsPlayer() && entry >= NPC_MOGRAINE && entry <= NPC_BLAUMEUX)
+            caster->getThreatManager().modifyThreatPercent(target, -50);
+
         int32 damage;
         switch (aura->GetStackAmount())
         {
-            case 1:
-                return;
+            case 1: return;
             case 2: damage = 250; break;
             case 3: damage = 1000; break;
             case 4: damage = 3000; break;
-            default:
-                damage = 1000 * aura->GetStackAmount();
-                break;
+            default: damage = 1000 * aura->GetStackAmount(); break;
         }
 
-        if (Unit* caster = aura->GetCaster())
-            caster->CastCustomSpell(aura->GetTarget(), 28836, &damage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
+        caster->CastCustomSpell(target, SPELL_MARK_DAMAGE, &damage, nullptr, nullptr, TRIGGERED_OLD_TRIGGERED, nullptr, aura);
     }
 };
 

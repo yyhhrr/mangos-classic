@@ -30,6 +30,16 @@ EndScriptData
 
 static constexpr uint32 heiganPassageGroups[] = {5330001, 5330025, 5330026, 5330027};
 
+static constexpr uint32 horsemenEntries[] = {NPC_MOGRAINE, NPC_ZELIEK, NPC_THANE, NPC_BLAUMEUX};
+
+enum HorsemanSpiritSpells
+{
+    SPELL_SUMMON_MOGRAINE_SPIRIT = 28928,
+    SPELL_SUMMON_BLAUMEUX_SPIRIT = 28931,
+    SPELL_SUMMON_KORTHAZZ_SPIRIT = 28932,
+    SPELL_SUMMON_ZELIEK_SPIRIT   = 28934,
+};
+
 static const DialogueEntry naxxDialogue[] =
 {
     {NPC_KELTHUZAD,         0,                10000},
@@ -57,7 +67,6 @@ static const DialogueEntry naxxDialogue[] =
 instance_naxxramas::instance_naxxramas(Map* map) : ScriptedInstance(map), DialogueHelper(naxxDialogue),
     m_sapphironSpawnTimer(0),
     m_tauntTimer(0),
-    m_horsemenKilled(0),
     m_horsemenTauntTimer(30 * MINUTE * IN_MILLISECONDS),
     m_livingPoisonTimer(0),
     m_despawnKTTriggerTimer(0),
@@ -160,15 +169,19 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
         case NPC_THANE:
         case NPC_BLAUMEUX:
         case NPC_MOGRAINE:
-        case NPC_SPIRIT_OF_BLAUMEUX:
-        case NPC_SPIRIT_OF_MOGRAINE:
-        case NPC_SPIRIT_OF_KORTHAZZ:
-        case NPC_SPIRIT_OF_ZELIREK:
         case NPC_GOTHIK:
         case NPC_SAPPHIRON:
         case NPC_KELTHUZAD:
         case NPC_THE_LICHKING:
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
+            break;
+        case NPC_SPIRIT_OF_BLAUMEUX:
+        case NPC_SPIRIT_OF_MOGRAINE:
+        case NPC_SPIRIT_OF_KORTHAZZ:
+        case NPC_SPIRIT_OF_ZELIREK:
+        case NPC_HORSEMEN_VOID_ZONE:
+            if (creature->IsTemporarySummon())
+                m_horsemenSummons.insert(creature->GetObjectGuid());
             break;
         case NPC_HEIGAN_PLAGUE_WAVE:
             if (!creature->IsTemporarySummon())
@@ -270,6 +283,17 @@ static void SetGothikEntranceState(GameObject* door, uint32 razuvious, uint32 go
     SetEncounterDoorState(door, razuvious == DONE && gothik != IN_PROGRESS && gothik != SPECIAL);
 }
 
+static void SetHorsemenDoorState(GameObject* door, uint32 gothik, uint32 horsemen)
+{
+    SetEncounterDoorState(door, gothik == DONE && horsemen != IN_PROGRESS);
+}
+
+void instance_naxxramas::UpdateHorsemenDoor()
+{
+    if (GameObject* door = GetSingleGameObjectFromStorage(GO_MILI_HORSEMEN_DOOR, true))
+        SetHorsemenDoorState(door, GetData(TYPE_GOTHIK), GetData(TYPE_FOUR_HORSEMEN));
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
@@ -320,8 +344,7 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             SetEncounterDoorState(gameObject, m_auiEncounter[TYPE_GOTHIK] != IN_PROGRESS);
             break;
         case GO_MILI_HORSEMEN_DOOR:
-            if (m_auiEncounter[TYPE_GOTHIK] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            SetHorsemenDoorState(gameObject, GetData(TYPE_GOTHIK), GetData(TYPE_FOUR_HORSEMEN));
             break;
         case GO_CHEST_HORSEMEN_NORM:
             break;
@@ -419,6 +442,10 @@ void instance_naxxramas::OnCreatureDeath(Creature* creature)
 {
     switch (creature->GetEntry())
     {
+        case NPC_MOGRAINE: HandleHorsemanDeath(*creature, SPELL_SUMMON_MOGRAINE_SPIRIT); break;
+        case NPC_ZELIEK: HandleHorsemanDeath(*creature, SPELL_SUMMON_ZELIEK_SPIRIT); break;
+        case NPC_THANE: HandleHorsemanDeath(*creature, SPELL_SUMMON_KORTHAZZ_SPIRIT); break;
+        case NPC_BLAUMEUX: HandleHorsemanDeath(*creature, SPELL_SUMMON_BLAUMEUX_SPIRIT); break;
         case NPC_CRYPT_GUARD:
             if (m_auiEncounter[TYPE_ANUB_REKHAN] == IN_PROGRESS)
                 if (Creature* anub = GetSingleCreatureFromStorage(NPC_ANUB_REKHAN, true))
@@ -469,13 +496,21 @@ void instance_naxxramas::OnCreatureDeath(Creature* creature)
 
 void instance_naxxramas::OnCreatureEvade(Creature* creature)
 {
-    if (creature->GetEntry() != NPC_FAERLINA)
-        return;
-
-    // Normal evade preserves possession auras. Restore the worshippers' AI before linked creatures reset.
-    for (ObjectGuid guid : m_faerlinaWorshippers)
-        if (Creature* worshipper = instance->GetCreature(guid))
-            worshipper->BreakCharmIncoming();
+    switch (creature->GetEntry())
+    {
+        case NPC_FAERLINA:
+            // Normal evade preserves possession auras. Restore the worshippers' AI before linked creatures reset.
+            for (ObjectGuid guid : m_faerlinaWorshippers)
+                if (Creature* worshipper = instance->GetCreature(guid))
+                    worshipper->BreakCharmIncoming();
+            break;
+        case NPC_MOGRAINE:
+        case NPC_ZELIEK:
+        case NPC_THANE:
+        case NPC_BLAUMEUX:
+            SetData(TYPE_FOUR_HORSEMEN, FAIL);
+            break;
+    }
 }
 
 void instance_naxxramas::OnCreatureRespawn(Creature* creature)
@@ -512,6 +547,53 @@ bool instance_naxxramas::CanSpawnCreatureGroup(uint32 groupId) const
 {
     return m_auiEncounter[TYPE_HEIGAN] != DONE ||
         std::find(std::begin(heiganPassageGroups), std::end(heiganPassageGroups), groupId) == std::end(heiganPassageGroups);
+}
+
+void instance_naxxramas::HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell)
+{
+    if (GetData(TYPE_FOUR_HORSEMEN) != IN_PROGRESS ||
+        !m_deadHorsemen.emplace(horseman.GetEntry(), horseman.GetDbGuid()).second)
+        return;
+
+    if (m_deadHorsemen.size() == std::size(horsemenEntries))
+        SetData(TYPE_FOUR_HORSEMEN, DONE);
+    else
+        horseman.CastSpell(nullptr, spiritSpell, TRIGGERED_OLD_TRIGGERED);
+}
+
+void instance_naxxramas::DespawnHorsemenSummons()
+{
+    GuidSet summons;
+    summons.swap(m_horsemenSummons);
+    for (ObjectGuid guid : summons)
+        if (Creature* summon = instance->GetCreature(guid); summon && !instance->IsInRemoveList(summon))
+            static_cast<TemporarySpawn*>(summon)->UnSummon();
+}
+
+void instance_naxxramas::ResetHorsemen()
+{
+    DespawnHorsemenSummons();
+    for (uint32 entry : horsemenEntries)
+        if (Creature* horseman = GetSingleCreatureFromStorage(entry, true); horseman && horseman->IsAlive() && horseman->IsInCombat())
+            horseman->AI()->EnterEvadeMode();
+
+    for (auto const& [entry, dbGuid] : m_deadHorsemen)
+    {
+        Creature* horseman = GetSingleCreatureFromStorage(entry, true);
+        if (horseman && horseman->IsAlive())
+            continue;
+
+        if (horseman && !horseman->IsUsingNewSpawningSystem())
+            horseman->Respawn();
+        else if (dbGuid)
+        {
+            if (horseman)
+                horseman->RemoveCorpse();
+            // Let the old corpse leave the map before recreating a spawn-managed knight.
+            instance->GetSpawnManager().RespawnCreature(dbGuid, 1);
+        }
+    }
+    m_deadHorsemen.clear();
 }
 
 void instance_naxxramas::SetData(uint32 type, uint32 data)
@@ -609,6 +691,7 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 SetEncounterDoorState(gate, data != IN_PROGRESS);
             if (GameObject* gate = GetSingleGameObjectFromStorage(GO_MILI_GOTH_EXIT_GATE))
                 SetEncounterDoorState(gate, data == DONE);
+            UpdateHorsemenDoor();
 
             if (data == FAIL)
             {
@@ -628,7 +711,6 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 if (data == DONE)
                 {
                     StopGothikWaves();
-                    DoUseDoorOrButton(GO_MILI_HORSEMEN_DOOR);
                     StartNextDialogueText(NPC_THANE);
                 }
             }
@@ -636,42 +718,23 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
         }
         case TYPE_FOUR_HORSEMEN:
         {
-            // Skip if already set
-            if (m_auiEncounter[type] == data)
+            uint32 const previous = m_auiEncounter[type];
+            if (previous == data || previous == DONE ||
+                (data == FAIL && previous != IN_PROGRESS) ||
+                (data == DONE && (previous != IN_PROGRESS || m_deadHorsemen.size() != std::size(horsemenEntries))))
                 return;
-            if (data == DONE)
-            {
-                ++m_horsemenKilled;
 
-                if (m_horsemenKilled != 4)
-                    break;
-            }
-            if (data == FAIL)
-            {
-                m_horsemenKilled = 0;
-                std::vector<uint32> entries = {NPC_BLAUMEUX, NPC_MOGRAINE, NPC_ZELIEK, NPC_THANE};
-                for (uint32 entry : entries)
-                {
-                    if (Creature* creature = GetSingleCreatureFromStorage(entry))
-                    {
-                        if (creature->IsInCombat())
-                            creature->AI()->EnterEvadeMode();
-                    }
-                }
-            }
             m_auiEncounter[type] = data;
-            DoUseDoorOrButton(GO_MILI_HORSEMEN_DOOR);
-            // Despawn Horsemen's spirit on FAIL or DONE
-            std::vector<uint32> entries = {NPC_SPIRIT_OF_BLAUMEUX, NPC_SPIRIT_OF_MOGRAINE, NPC_SPIRIT_OF_KORTHAZZ, NPC_SPIRIT_OF_ZELIREK};
-            for (uint32 entry : entries)
+            UpdateHorsemenDoor();
+            if (data == FAIL)
+                ResetHorsemen();
+            else if (data == DONE)
             {
-                if (Creature* spirit = GetSingleCreatureFromStorage(entry))
-                    spirit->ForcedDespawn();
-            }
-            if (data == DONE)
-            {
-                DoUseDoorOrButton(GO_MILI_EYE_RAMP);
-                DoUseDoorOrButton(GO_MILI_EYE_BOSS);
+                DespawnHorsemenSummons();
+                m_deadHorsemen.clear();
+                for (uint32 entry : {GO_MILI_EYE_RAMP, GO_MILI_EYE_BOSS})
+                    if (GameObject* eye = GetSingleGameObjectFromStorage(entry, true))
+                        eye->SetGoState(GO_STATE_ACTIVE);
                 DoRespawnGameObject(GO_MILI_PORTAL, 30 * MINUTE);
                 DoToggleGameObjectFlags(GO_MILI_PORTAL, GO_FLAG_NO_INTERACT, false);
                 DoRespawnGameObject(GO_CHEST_HORSEMEN_NORM, 30 * MINUTE);
@@ -840,6 +903,7 @@ void instance_naxxramas::Load(const char* chrIn)
     if (m_auiEncounter[TYPE_GOTHIK] == SPECIAL)
         m_auiEncounter[TYPE_GOTHIK] = NOT_STARTED;
 
+    UpdateHorsemenDoor();
     OUT_LOAD_INST_DATA_COMPLETE;
 }
 
@@ -868,7 +932,7 @@ void instance_naxxramas::ApplyEventReset(uint32 eventId, std::string const& data
     if (eventId != TYPE_FOUR_HORSEMEN)
         return;
     m_auiEncounter[TYPE_FOUR_HORSEMEN] = NOT_STARTED;
-    m_horsemenKilled = 0;
+    m_deadHorsemen.clear();
     m_horsemenTauntTimer = 30 * IN_MILLISECONDS;
     m_tauntTimer = 0;
     m_strInstData = data;
@@ -877,11 +941,8 @@ void instance_naxxramas::ApplyEventReset(uint32 eventId, std::string const& data
     for (uint32 entry : {GO_MILI_EYE_RAMP, GO_MILI_EYE_BOSS})
         if (GameObject* eye = GetSingleGameObjectFromStorage(entry, true))
             eye->SetGoState(GO_STATE_READY);
-    if (GameObject* door = GetSingleGameObjectFromStorage(GO_MILI_HORSEMEN_DOOR, true))
-        door->SetGoState(GetData(TYPE_GOTHIK) == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
-    for (uint32 entry : {NPC_SPIRIT_OF_BLAUMEUX, NPC_SPIRIT_OF_MOGRAINE, NPC_SPIRIT_OF_KORTHAZZ, NPC_SPIRIT_OF_ZELIREK})
-        if (Creature* spirit = GetSingleCreatureFromStorage(entry, true))
-            spirit->ForcedDespawn();
+    UpdateHorsemenDoor();
+    DespawnHorsemenSummons();
     for (auto const& reference : instance->GetPlayers())
         for (uint32 spell : {28832u, 28833u, 28834u, 28835u})
             reference.getSource()->RemoveAurasDueToSpell(spell);
@@ -913,6 +974,10 @@ uint32 instance_naxxramas::GetData(uint32 type) const
 
 void instance_naxxramas::Update(uint32 diff)
 {
+    // A delayed spell may create a zone after the attempt has already ended.
+    if (!m_horsemenSummons.empty() && GetData(TYPE_FOUR_HORSEMEN) != IN_PROGRESS)
+        DespawnHorsemenSummons();
+
     // Handle the continuous spawning of Living Poison blobs in Patchwerk corridor
     if (m_livingPoisonTimer)
     {

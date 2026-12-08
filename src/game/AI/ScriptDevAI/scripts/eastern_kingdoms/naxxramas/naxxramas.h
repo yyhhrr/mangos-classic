@@ -94,6 +94,7 @@ enum
     NPC_ZELIEK                  = 16063,
     NPC_THANE                   = 16064,
     NPC_BLAUMEUX                = 16065,
+    NPC_HORSEMEN_VOID_ZONE      = 16697,
 
     NPC_SPIRIT_OF_MOGRAINE      = 16775,
     NPC_SPIRIT_OF_BLAUMEUX      = 16776,
@@ -328,7 +329,6 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
 
         uint32 m_sapphironSpawnTimer;
         uint32 m_tauntTimer;
-        uint8 m_horsemenKilled;
         uint32 m_livingPoisonTimer;
         uint32 m_screamsTimer;
         uint32 m_horsemenTauntTimer;
@@ -339,6 +339,15 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         bool isFaerlinaIntroDone;
 
         void JustDidDialogueStep(int32 entry) override;
+
+    private:
+        void UpdateHorsemenDoor();
+        void HandleHorsemanDeath(Creature& horseman, uint32 spiritSpell);
+        void ResetHorsemen();
+        void DespawnHorsemenSummons();
+
+        std::map<uint32, uint32> m_deadHorsemen;
+        GuidSet m_horsemenSummons;
 };
 
 #endif
