@@ -81,6 +81,8 @@ enum
 
     NPC_ZOMBIE_CHOW             = 16360,
     NPC_GLUTH                   = 15932,
+    NPC_HEIGAN                  = 15936,
+    NPC_HEIGAN_PLAGUE_WAVE      = 17293,
     NPC_THADDIUS                = 15928,
     NPC_STALAGG                 = 15929,
     NPC_FEUGEN                  = 15930,

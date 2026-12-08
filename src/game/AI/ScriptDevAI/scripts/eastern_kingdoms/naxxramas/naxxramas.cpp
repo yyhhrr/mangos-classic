@@ -147,6 +147,7 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
         case NPC_ANUB_REKHAN:
         case NPC_FAERLINA:
         case NPC_MAEXXNA:
+        case NPC_HEIGAN:
         case NPC_GLUTH:
         case NPC_THADDIUS:
         case NPC_STALAGG:
@@ -164,6 +165,13 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
         case NPC_KELTHUZAD:
         case NPC_THE_LICHKING:
             m_npcEntryGuidStore[creature->GetEntry()] = creature->GetObjectGuid();
+            break;
+        case NPC_HEIGAN_PLAGUE_WAVE:
+            if (!creature->IsTemporarySummon())
+            {
+                m_npcEntryGuidStore[NPC_HEIGAN_PLAGUE_WAVE] = creature->GetObjectGuid();
+                creature->SetActiveObjectState(true);
+            }
             break;
         case NPC_NAXXRAMAS_TRIGGER:
         {
@@ -283,8 +291,7 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             SetNothDoorState(gameObject, m_auiEncounter[TYPE_NOTH] == DONE && m_auiEncounter[TYPE_HEIGAN] != IN_PROGRESS);
             break;
         case GO_PLAG_HEIG_EXIT_HALLWAY:
-            if (m_auiEncounter[TYPE_HEIGAN] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            gameObject->SetGoState(m_auiEncounter[TYPE_HEIGAN] == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case GO_PLAG_LOAT_DOOR:
             break;
@@ -528,8 +535,8 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 if (GameObject* door = GetSingleGameObjectFromStorage(GO_PLAG_HEIG_ENTRY_DOOR))
                     door->SetGoState(GO_STATE_ACTIVE);
             }
-            if (data == DONE)
-                DoUseDoorOrButton(GO_PLAG_HEIG_EXIT_HALLWAY);
+            if (GameObject* hallwayExit = GetSingleGameObjectFromStorage(GO_PLAG_HEIG_EXIT_HALLWAY))
+                hallwayExit->SetGoState(data == DONE ? GO_STATE_ACTIVE : GO_STATE_READY);
             break;
         case TYPE_LOATHEB:
             m_auiEncounter[type] = data;

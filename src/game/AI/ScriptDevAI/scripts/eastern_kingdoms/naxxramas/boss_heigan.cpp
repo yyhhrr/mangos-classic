@@ -16,15 +16,13 @@
 
 /* ScriptData
 SDName: Boss_Heigan
-SD%Complete: 80
-SDComment: Missing poison inside the eye stalk tunnel in phase 2
-           Candidate spell is 30122 (correct damage range and already used in encounter) but there is no evidence of this
-           and of how the spell is cast and by who (no data found in sniffs as this part was removed in WotLK)
+SDComment:
 SDCategory: Naxxramas
 EndScriptData */
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
 #include "naxxramas.h"
 
 enum
@@ -44,31 +42,48 @@ enum
     SAY_DEATH               = 13044,
 
     // Heigan spells
-    SPELL_DECREPIT_FEVER    = 29998,
-    SPELL_MANA_BURN         = 29310,
     SPELL_TELEPORT_SELF     = 30211,
     SPELL_TELEPORT_PLAYERS  = 29273,
-    SPELL_PLAGUE_CLOUD      = 29350,                // Channel spell periodically triggering spell 30122
-    SPELL_PLAGUE_WAVE_SLOW  = 29351,                // Activates the traps during phase 1; triggers spell 30116, 30117, 30118, 30119 each 10 secs
-    SPELL_PLAGUE_WAVE_FAST  = 30114,                // Activates the traps during phase 2; triggers spell 30116, 30117, 30118, 30119 each 3 secs
-    SPELL_TELEPORT_TRIGGER  = 29499,
+    SPELL_PLAGUE_CLOUD      = 29350,                // Heigan's 45-second platform channel
+    SPELL_FISSURE_ERUPTION  = 29371,                // Cast by activated floor traps
+    SPELL_TUNNEL_ERUPTION   = 30244,                // Normally triggered by 30243 every 3 seconds
 
     MAX_PLAYERS_TELEPORT    = 3,
 
-    NPC_PLAGUE_WAVE         = 17293,                // Control plague waves
     NPC_WORLD_TRIGGER       = 15384
 };
 
-static const float resetX = 2825.0f;                // Beyond this X-line, Heigan is outside his room and should reset (leashing)
+static constexpr float MAX_ROOM_X = 2825.0f;
+static constexpr float TUNNEL_DOOR_Y = -3737.34f;
+static constexpr auto SLOW_ERUPTION_INTERVAL = 10s;
+static constexpr auto FAST_ERUPTION_INTERVAL = 3s;
 
+// Eye Stalk spawn locations that cover the tunnel at the eruption's 30-yard radius.
+static Position const tunnelWavePositions[] =
+{
+    {2761.28f, -3765.37f, 275.08f, 1.24f},
+    {2797.91f, -3776.86f, 275.08f, 2.25f},
+    {2821.16f, -3759.75f, 275.08f, 4.47f},
+    {2843.54f, -3768.08f, 275.08f, 3.06f},
+    {2867.20f, -3778.21f, 275.08f, 3.01f},
+    {2895.25f, -3779.50f, 275.08f, 2.40f},
+};
+
+static bool IsInHeiganRoom(WorldObject const& object)
+{
+    return object.GetPositionX() >= 2723.f && object.GetPositionX() <= MAX_ROOM_X &&
+        object.GetPositionY() >= TUNNEL_DOOR_Y && object.GetPositionY() <= -3640.f;
+}
+
+static bool IsInEyeStalkTunnel(WorldObject const& object)
+{
+    return object.GetPositionX() >= 2742.f && object.GetPositionX() <= 2921.f &&
+        object.GetPositionY() >= -3800.f && object.GetPositionY() < TUNNEL_DOOR_Y;
+}
 
 enum HeiganActions
 {
     HEIGAN_TAUNT,
-    HEIGAN_ERUPTIONS,
-    HEIGAN_PHASE_PLATFORM,
-    HEIGAN_PHASE_GROUND,
-    HEIGAN_CHANNELING,
     HEIGAN_ACTION_MAX,
     HEIGAN_DOOR,
 };
@@ -81,156 +96,252 @@ struct boss_heiganAI : public BossAI
         {
             float respawnX, respawnY, respawnZ;
             m_creature->GetRespawnCoord(respawnX, respawnY, respawnZ);
-            return m_creature->GetDistance2d(respawnX, respawnY) > 90.f || x > resetX;
+            return m_creature->GetDistance2d(respawnX, respawnY) > 90.f || x > MAX_ROOM_X;
         });
         SetDataType(TYPE_HEIGAN);
         AddOnKillText(SAY_SLAY);
         AddOnDeathText(SAY_DEATH);
         AddOnAggroText(SAY_AGGRO1, SAY_AGGRO2, SAY_AGGRO3);
-        AddCombatAction(HEIGAN_PHASE_PLATFORM, 90s);
         AddCombatAction(HEIGAN_TAUNT, 25u * IN_MILLISECONDS, 90u * IN_MILLISECONDS);
-        AddCustomAction(HEIGAN_ERUPTIONS, true, [&]() { StartEruptions(m_phase == PHASE_GROUND ? SPELL_PLAGUE_WAVE_SLOW : SPELL_PLAGUE_WAVE_FAST); });
-        AddCustomAction(HEIGAN_PHASE_GROUND, true, [&]() { HandleGroundPhase(); }, TIMER_COMBAT_COMBAT);
         AddCustomAction(HEIGAN_DOOR, true, [&]() { CloseEntrance(); });
-        AddCustomAction(HEIGAN_CHANNELING, true, [&]() { HandleChanneling(); }, TIMER_COMBAT_COMBAT);
     }
-
-    ScriptedInstance* m_instance;
-
-    uint8 m_phase;
 
     void Reset() override
     {
-        CombatAI::Reset();
-
-        m_phase = PHASE_GROUND;
-
-        StopEruptions();
-    }
-
-    uint32 GetSubsequentActionTimer(uint32 id)
-    {
-        switch (id)
-        {
-            case HEIGAN_TAUNT: return urand(25, 90) * IN_MILLISECONDS;
-            default: return 0; // never occurs but for compiler
-        }
+        StopEncounter();
+        BossAI::Reset();
+        SetCombatMovement(true);
+        SetMeleeEnabled(true);
+        StopTargeting(false);
     }
 
     void Aggro(Unit* unit) override
     {
         BossAI::Aggro(unit);
-        ResetTimer(HEIGAN_ERUPTIONS, 5u * IN_MILLISECONDS);
+        m_encounterActive = true;
+        TimePoint const now = m_creature->GetMap()->GetCurrentClockTime();
+        m_phaseEnds = now + 90s;
+        m_nextEruption = now + 15s;
         ResetTimer(HEIGAN_DOOR, 15u * IN_MILLISECONDS);
     }
 
     void JustDied(Unit* killer) override
     {
+        StopEncounter();
         BossAI::JustDied(killer);
-        StopEruptions();
     }
 
     void EnterEvadeMode() override
     {
-        ScriptedAI::EnterEvadeMode();
-
-        if (m_instance)
-            m_instance->SetData(TYPE_HEIGAN, FAIL);
-
-        StopEruptions();
-    }
-
-    void HandleGroundPhase()
-    {
-        for (uint32 action : {HEIGAN_TAUNT})
-            ResetCombatAction(action, 5000);
-        AddInitialCooldowns();
-        m_creature->InterruptNonMeleeSpells(true);
-        SetCombatMovement(true, true);
-        SetMeleeEnabled(true);
-        StopEruptions();
-        m_phase = PHASE_GROUND;
-        ResetTimer(HEIGAN_ERUPTIONS, 100u);
-        ResetCombatAction(HEIGAN_PHASE_PLATFORM, 90u * IN_MILLISECONDS);
-    }
-
-    void HandlePlatformPhase()
-    {
-        for (uint32 action : {HEIGAN_TAUNT})
-            DisableCombatAction(action);
-        SetCombatMovement(false, true);
-        SetMeleeEnabled(false);
-        if (DoCastSpellIfCan(nullptr, SPELL_TELEPORT_SELF) == CAST_OK)
-        {
-            StopEruptions();
-            m_phase = PHASE_PLATFORM;
-            ResetTimer(HEIGAN_ERUPTIONS, 3000u); // Small delay to let enough time for players to reach the first safe zone
-            ResetTimer(HEIGAN_CHANNELING, 100u);
-        }
-        ResetTimer(HEIGAN_PHASE_GROUND, 45u * IN_MILLISECONDS);
-    }
-
-    void StartEruptions(uint32 spellId)
-    {
-        // Clear current plague waves controller spell before applying the new one
-        if (Creature* trigger = GetClosestCreatureWithEntry(m_creature, NPC_PLAGUE_WAVE, 100.0f))
-        {
-            trigger->RemoveAllAuras();
-            trigger->CastSpell(trigger, spellId, TRIGGERED_OLD_TRIGGERED);
-        }
-    }
-
-    void StopEruptions()
-    {
-        // Reset Plague Waves
-        if (Creature* trigger = GetClosestCreatureWithEntry(m_creature, NPC_PLAGUE_WAVE, 100.0f))
-            trigger->RemoveAllAuras();
-    }
-
-    void CloseEntrance()
-    {
-        if (!m_instance)
+        if (IsReturningHome())
             return;
-
-        if (GameObject* door = m_instance->GetSingleGameObjectFromStorage(GO_PLAG_HEIG_ENTRY_DOOR))
-            door->SetGoState(GO_STATE_READY);
+        StopEncounter();
+        BossAI::EnterEvadeMode();
     }
 
-    void HandleChanneling()
+    void UpdateAI(uint32 diff) override
     {
-        DoBroadcastText(SAY_CHANNELING, m_creature);
-        DoCastSpellIfCan(nullptr, SPELL_PLAGUE_CLOUD);
-        // ToDo: fill the tunnel with poison - required further research
+        if (m_encounterActive && m_creature->IsInCombat() && !m_creature->getThreatManager().isThreatListEmpty())
+            UpdateEncounter(m_creature->GetMap()->GetCurrentClockTime());
+        BossAI::UpdateAI(diff);
     }
 
     void ExecuteAction(uint32 action) override
     {
-        if (!m_instance)
+        if (action != HEIGAN_TAUNT)
             return;
 
-        switch (action)
+        static constexpr uint32 taunts[] = { SAY_TAUNT1, SAY_TAUNT2, SAY_TAUNT3, SAY_TAUNT4 };
+        DoBroadcastText(taunts[urand(0, 3)], m_creature);
+        ResetCombatAction(HEIGAN_TAUNT, urand(25, 90) * IN_MILLISECONDS);
+    }
+
+    bool CanTeleportPlayer(Unit const& target) const
+    {
+        if (!m_encounterActive || m_phase != PHASE_GROUND || !target.IsPlayer() || !target.IsAlive() ||
+            &target == m_creature->GetVictim() || !IsInHeiganRoom(target))
+            return false;
+
+        ThreatList const& threat = m_creature->getThreatManager().getThreatList();
+        auto const highest = std::max_element(threat.begin(), threat.end(),
+            [](HostileReference const* left, HostileReference const* right) { return left->getThreat() < right->getThreat(); });
+        return highest != threat.end() && (*highest)->getUnitGuid() != target.GetObjectGuid() &&
+            std::any_of(threat.begin(), threat.end(),
+                [&](HostileReference const* ref) { return ref->getUnitGuid() == target.GetObjectGuid(); });
+    }
+
+    bool OwnsTunnelTrigger(WorldObject const& caster) const
+    {
+        return m_tunnelTriggers.count(caster.GetObjectGuid());
+    }
+
+    bool IsCurrentEruption(Spell const& spell) const
+    {
+        if (!m_eruptionInProgress)
+            return false;
+        if (spell.m_spellInfo->Id == SPELL_TUNNEL_ERUPTION)
+            return OwnsTunnelTrigger(*spell.GetTrueCaster());
+        return spell.GetTrueCaster()->IsGameObject() && spell.GetCaster() && spell.GetCaster() == GetRoomTrigger();
+    }
+
+    bool HasTakenEruption(ObjectGuid guid) const
+    {
+        return m_eruptionVictims.count(guid);
+    }
+
+    bool RecordEruption(ObjectGuid guid)
+    {
+        return m_eruptionVictims.insert(guid).second;
+    }
+
+private:
+    ScriptedInstance* m_instance;
+    uint8 m_phase = PHASE_GROUND;
+    uint8 m_safeZoneStep = 0;
+    bool m_encounterActive = false;
+    bool m_eruptionInProgress = false;
+    bool m_floorEruptionReady = true;
+    TimePoint m_phaseEnds;
+    TimePoint m_nextEruption;
+    TimePoint m_nextChannelAttempt;
+    GuidSet m_tunnelTriggers;
+    GuidSet m_eruptionVictims;
+
+    void UpdateEncounter(TimePoint now)
+    {
+        // The phase boundary always takes priority over a wave due on the same update.
+        if (now >= m_phaseEnds)
         {
-            case HEIGAN_TAUNT:
-            {
-                switch (urand(0, 3))
-                {
-                    case 0: DoBroadcastText(SAY_TAUNT1, m_creature); break;
-                    case 1: DoBroadcastText(SAY_TAUNT2, m_creature); break;
-                    case 2: DoBroadcastText(SAY_TAUNT3, m_creature); break;
-                    case 3: DoBroadcastText(SAY_TAUNT4, m_creature); break;
-                }
-                ResetCombatAction(action, GetSubsequentActionTimer(action));
-                return;
-            }
-            case HEIGAN_PHASE_PLATFORM:
-            {
-                HandlePlatformPhase();
-                DisableCombatAction(action);
-                return;
-            }
-            default:
-                return;
+            if (m_phase == PHASE_PLATFORM)
+                StartGroundPhase(now);
+            else
+                TryStartPlatformPhase(now);
         }
+
+        if (m_phase == PHASE_PLATFORM && m_nextChannelAttempt != TimePoint{} && now >= m_nextChannelAttempt)
+        {
+            if (DoCastSpellIfCan(nullptr, SPELL_PLAGUE_CLOUD) == CAST_OK)
+            {
+                DoBroadcastText(SAY_CHANNELING, m_creature);
+                m_nextChannelAttempt = TimePoint{};
+            }
+            else
+                m_nextChannelAttempt = now + 250ms;
+        }
+        if (now >= m_nextEruption)
+        {
+            Erupt();
+            m_nextEruption = now + (m_phase == PHASE_GROUND ? SLOW_ERUPTION_INTERVAL : FAST_ERUPTION_INTERVAL);
+        }
+    }
+
+    void StartGroundPhase(TimePoint now)
+    {
+        ClearTunnelTriggers();
+        m_nextChannelAttempt = TimePoint{};
+        m_creature->InterruptNonMeleeSpells(true);
+        m_creature->SetSpellList(m_creature->GetCreatureInfo()->SpellList);
+        SetCombatMovement(true, true);
+        SetMeleeEnabled(true);
+        StopTargeting(false);
+        ResetCombatAction(HEIGAN_TAUNT, 5s);
+
+        m_phase = PHASE_GROUND;
+        m_safeZoneStep = 0;
+        m_floorEruptionReady = true;
+        m_phaseEnds = now + 90s;
+        m_nextEruption = now + SLOW_ERUPTION_INTERVAL;
+    }
+
+    void TryStartPlatformPhase(TimePoint now)
+    {
+        if (DoCastSpellIfCan(nullptr, SPELL_TELEPORT_SELF) != CAST_OK)
+        {
+            m_phaseEnds = now + 250ms;
+            return;
+        }
+
+        m_phase = PHASE_PLATFORM;
+        m_safeZoneStep = 0;
+        m_floorEruptionReady = false;
+        m_phaseEnds = now + 45s;
+        m_nextEruption = now + FAST_ERUPTION_INTERVAL;
+        m_nextChannelAttempt = now + 100ms;
+
+        DisableCombatAction(HEIGAN_TAUNT);
+        m_creature->SetSpellList(0);
+        SetCombatMovement(false, true);
+        SetMeleeEnabled(false);
+        StopTargeting(true);
+        for (Position const& anchor : tunnelWavePositions)
+            if (Creature* trigger = m_creature->SummonCreature(NPC_HEIGAN_PLAGUE_WAVE,
+                anchor.x, anchor.y, anchor.z, anchor.o, TEMPSPAWN_TIMED_DESPAWN, 45000))
+                m_tunnelTriggers.insert(trigger->GetObjectGuid());
+    }
+
+    Creature* GetRoomTrigger() const
+    {
+        return m_instance ? m_instance->GetSingleCreatureFromStorage(NPC_HEIGAN_PLAGUE_WAVE, true) : nullptr;
+    }
+
+    void Erupt()
+    {
+        // All fissures and tunnel eruptions in this wave share one set of damaged players.
+        static constexpr uint32 waveSpells[] = { 30116, 30117, 30118, 30119, 30118, 30117 };
+        m_eruptionVictims.clear();
+        m_eruptionInProgress = true;
+        if (m_floorEruptionReady)
+        {
+            if (Creature* trigger = GetRoomTrigger())
+                trigger->CastSpell(trigger, waveSpells[m_safeZoneStep], TRIGGERED_OLD_TRIGGERED);
+            m_safeZoneStep = (m_safeZoneStep + 1) % std::size(waveSpells);
+        }
+        // Tunnel poison starts one interval before the first fast floor eruption.
+        m_floorEruptionReady = true;
+        if (m_phase == PHASE_PLATFORM)
+        {
+            Map* map = m_creature->GetMap();
+            GuidSet const triggers = m_tunnelTriggers;
+            for (ObjectGuid guid : triggers)
+            {
+                if (!m_eruptionInProgress)
+                    break;
+                if (Creature* trigger = map->GetCreature(guid); trigger && !map->IsInRemoveList(trigger))
+                    trigger->CastSpell(trigger, SPELL_TUNNEL_ERUPTION, TRIGGERED_OLD_TRIGGERED);
+            }
+        }
+        m_eruptionInProgress = false;
+    }
+
+    void ClearTunnelTriggers()
+    {
+        Map* map = m_creature->GetMap();
+        for (ObjectGuid guid : m_tunnelTriggers)
+            if (Creature* trigger = map->GetCreature(guid); trigger && !map->IsInRemoveList(trigger))
+                static_cast<TemporarySpawn*>(trigger)->UnSummon();
+        m_tunnelTriggers.clear();
+    }
+
+    void StopEncounter()
+    {
+        m_encounterActive = false;
+        m_eruptionInProgress = false;
+        m_eruptionVictims.clear();
+        m_nextChannelAttempt = TimePoint{};
+        DisableTimer(HEIGAN_DOOR);
+        if (m_phase == PHASE_PLATFORM)
+            m_creature->InterruptNonMeleeSpells(true);
+        m_phase = PHASE_GROUND;
+        m_safeZoneStep = 0;
+        ClearTunnelTriggers();
+    }
+
+    void CloseEntrance()
+    {
+        if (!m_encounterActive || !m_instance)
+            return;
+        if (GameObject* door = m_instance->GetSingleGameObjectFromStorage(GO_PLAG_HEIG_ENTRY_DOOR))
+            door->SetGoState(GO_STATE_READY);
     }
 };
 
@@ -275,17 +386,50 @@ struct npc_diseased_maggotAI : public ScriptedAI
     }
 };
 
-// 29351 - Plague Wave Controller (Slow)
-// 30114 - Plague Wave Controller (Fast)
-struct PlagueWaveController : public AuraScript
+static boss_heiganAI* GetHeiganAI(WorldObject const& caster)
 {
-    void OnPeriodicTrigger(Aura* aura, PeriodicTriggerData& /* data */) const override
-    {
-        Unit* triggerTarget = aura->GetTriggerTarget();
-        uint32 spellForTick[6] = { 30116, 30117, 30118, 30119, 30118, 30117 };  // Circling back and forth through the 4 plague areas
-        uint32 tick = (aura->GetAuraTicks() - 1) % 6;
+    auto* instance = dynamic_cast<instance_naxxramas*>(caster.GetInstanceData());
+    Creature* boss = instance ? instance->GetSingleCreatureFromStorage(NPC_HEIGAN, true) : nullptr;
+    return boss ? dynamic_cast<boss_heiganAI*>(boss->AI()) : nullptr;
+}
 
-        triggerTarget->CastSpell(triggerTarget, spellForTick[tick], TRIGGERED_OLD_TRIGGERED, nullptr, aura, aura->GetCasterGuid(), nullptr);
+// 29371 and 30244 - Eruption
+struct HeiganEruptionDamage : public SpellScript
+{
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effIdx*/) const override
+    {
+        WorldObject const& caster = *spell->GetTrueCaster();
+        auto* heigan = GetHeiganAI(caster);
+        if (!heigan)
+            return true;
+
+        if (spell->m_spellInfo->Id == SPELL_TUNNEL_ERUPTION && heigan->OwnsTunnelTrigger(caster) &&
+            !IsInEyeStalkTunnel(*target))
+            return false;
+        return !target->IsPlayer() || !heigan->IsCurrentEruption(*spell) || !heigan->HasTakenEruption(target->GetObjectGuid());
+    }
+
+    void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
+    {
+        Unit* target = spell->GetUnitTarget();
+        if (effIdx != EFFECT_INDEX_0 || !target || !target->IsPlayer())
+            return;
+        if (auto* heigan = GetHeiganAI(*spell->GetTrueCaster()); heigan && heigan->IsCurrentEruption(*spell))
+            if (!heigan->RecordEruption(target->GetObjectGuid()))
+                spell->SetDamage(0);
+    }
+};
+
+// 29310 - Mana Burn
+struct HeiganManaBurn : public SpellScript
+{
+    void OnRadiusCalculate(Spell* spell, SpellEffectIndex /*effIdx*/, bool /*targetB*/, float& radius) const override
+    {
+        Unit const* caster = spell->GetCaster();
+        // The outer corners of the raised platform are beyond the normal 25-yard radius.
+        if (caster && caster->GetEntry() == NPC_HEIGAN && caster->GetPositionZ() >= 275.9f &&
+            caster->IsWithinDist2d(2794.61f, -3707.68f, 28.f))
+            radius = std::max(radius, 28.f);
     }
 };
 
@@ -295,6 +439,13 @@ struct TeleportTrigger : public SpellScript
     void OnInit(Spell* spell) const override
     {
         spell->SetMaxAffectedTargets(MAX_PLAYERS_TELEPORT);
+    }
+
+    bool OnCheckTarget(Spell const* spell, Unit* target, SpellEffectIndex /*effIdx*/) const override
+    {
+        Unit* caster = spell->GetCaster();
+        auto* heigan = caster ? dynamic_cast<boss_heiganAI*>(caster->AI()) : nullptr;
+        return heigan && heigan->CanTeleportPlayer(*target);
     }
 
     void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
@@ -318,6 +469,7 @@ void AddSC_boss_heigan()
     newScript->GetAI = &GetNewAIInstance<npc_diseased_maggotAI>;
     newScript->RegisterSelf();
 
-    RegisterSpellScript<PlagueWaveController>("spell_plague_wave_controller");
+    RegisterSpellScript<HeiganEruptionDamage>("spell_heigan_eruption_damage");
+    RegisterSpellScript<HeiganManaBurn>("spell_heigan_mana_burn");
     RegisterSpellScript<TeleportTrigger>("spell_teleport_trigger");
 }
