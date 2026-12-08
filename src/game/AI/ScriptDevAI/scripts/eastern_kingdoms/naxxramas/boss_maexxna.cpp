@@ -25,23 +25,12 @@ EndScriptData
 
 #include "AI/ScriptDevAI/include/sc_common.h"
 #include "AI/ScriptDevAI/base/BossAI.h"
+#include "Entities/TemporarySpawn.h"
 #include "naxxramas.h"
 
 enum
 {
-    EMOTE_BOSS_GENERIC_FRENZY   = 1191,
-
-    // Maexxna Spells
     SPELL_DOUBLE_ATTACK         = 19818,
-
-    SPELL_WEBSPRAY              = 29484,
-    SPELL_POISONSHOCK           = 28741,
-    SPELL_NECROTICPOISON        = 28776,
-    SPELL_FRENZY                = 28747,
-    SPELL_WEB_WRAP_INIT         = 28617,
-
-    SPELL_SUMMON_SPIDERLING_1   = 29434,                    // Summons 10 spiderlings
-//    SPELL_SUMMON_SPIDERLING_2 = 30076,                   // Summons 3 spiderlings
 
     // Web Wrap spells
     SPELL_WEB_WRAP_200          = 28618,
@@ -55,13 +44,21 @@ enum
     SPELL_SELF_STUN             = 29826,                    // Spell Id unsure
     SPELL_KILL_WEBWRAP          = 29108,
 
+    NPC_WEB_WRAP                = 16486,
     NPC_SPIDERLING              = 17055,
-    NPC_INVISIBLE_MAN           = 17286,                    // Handle the summoning of the players and Web Wrap NPCs
-
-    MAX_PLAYERS_WEB_WRAP        = 3,
-
-    TIMER_40_SEC                = 40000,                    // Used by all main abilities
 };
+
+static constexpr size_t MAX_PLAYERS_WEB_WRAP = 3;
+static constexpr float WEB_WRAP_ARRIVAL_RADIUS = 4.f;
+static constexpr auto WEB_WRAP_PULL_TIMEOUT = std::chrono::seconds(6);
+static constexpr auto WEB_WRAP_TELEPORT_TIMEOUT = std::chrono::seconds(3);
+
+static void RemoveWebWrapAuras(Unit& player)
+{
+    for (uint32 spellId : {SPELL_WEB_WRAP_200, SPELL_WEB_WRAP_300, SPELL_WEB_WRAP_400, SPELL_WEB_WRAP_500,
+                          SPELL_WEB_WRAP_SUMMON, SPELL_WEBWRAP_STUN})
+        player.RemoveAurasDueToSpell(spellId);
+}
 
 /*###################
 #   npc_web_wrap
@@ -72,13 +69,9 @@ struct npc_web_wrapAI : public ScriptedAI
 {
     npc_web_wrapAI(Creature* creature) : ScriptedAI(creature) { Reset(); }
 
-    uint32 m_checkVictimAliveTimer;
-
     void Reset() override
     {
         SetCombatMovement(false);
-        m_checkVictimAliveTimer = 1 * IN_MILLISECONDS;
-
         DoCastSpellIfCan(m_creature, SPELL_SELF_STUN, CAST_TRIGGERED);
     }
 
@@ -93,115 +86,212 @@ struct npc_web_wrapAI : public ScriptedAI
         m_creature->ForcedDespawn(5000);
     }
 
-    void UpdateAI(const uint32 diff) override
-    {
-        if (Unit* spawner = m_creature->GetSpawner())
-        {
-            // Check if the web wrapped player is still alive, if not, clear ourselves
-            if (m_checkVictimAliveTimer <= diff)
-            {
-                if (!spawner->IsAlive())
-                    DoCastSpellIfCan(nullptr, SPELL_CLEAR_WEB_WRAP_SELF, CAST_TRIGGERED);
-                m_checkVictimAliveTimer = 1 * IN_MILLISECONDS;
-            }
-            else
-                m_checkVictimAliveTimer -= diff;
-        }
-    }
 };
 
 /*###################
 #   boss_maexxna
 ###################*/
 
-enum MaexxnaActions
-{
-    MAEXXNA_ACTION_MAX,
-};
-
 struct boss_maexxnaAI : public BossAI
 {
-    boss_maexxnaAI(Creature* creature) : BossAI(creature, MAEXXNA_ACTION_MAX), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
+    boss_maexxnaAI(Creature* creature) : BossAI(creature, 0), m_instance(static_cast<ScriptedInstance*>(creature->GetInstanceData()))
     {
         SetDataType(TYPE_MAEXXNA);
     }
 
     ScriptedInstance* m_instance;
 
-    CreatureList m_summoningTriggers;
+    struct Wrap
+    {
+        Position anchor;
+        TimePoint deadline;
+        ObjectGuid cocoon;
+        bool stunned = false;
+        bool correctedPosition = false;
+    };
+
+    std::map<ObjectGuid, Wrap> m_wraps;
+    GuidSet m_spiderlings;
 
     void Reset() override
     {
+        ClearEncounterSummons();
         BossAI::Reset();
         DoCastSpellIfCan(nullptr, SPELL_DOUBLE_ATTACK, CAST_TRIGGERED | CAST_AURA_NOT_PRESENT);
+    }
+
+    void EnterEvadeMode() override
+    {
+        if (IsReturningHome())
+            return;
+
+        ClearEncounterSummons();
+        BossAI::EnterEvadeMode();
+    }
+
+    void JustDied(Unit* killer) override
+    {
+        ClearEncounterSummons();
+        BossAI::JustDied(killer);
     }
 
     void JustSummoned(Creature* summoned) override
     {
         if (summoned->GetEntry() == NPC_SPIDERLING)
+        {
+            m_spiderlings.insert(summoned->GetObjectGuid());
             summoned->SetInCombatWithZone();
+        }
+        else if (summoned->GetEntry() == NPC_WEB_WRAP)
+        {
+            auto wrap = m_wraps.find(summoned->GetSpawnerGuid());
+            if (wrap != m_wraps.end() && !wrap->second.cocoon)
+                wrap->second.cocoon = summoned->GetObjectGuid();
+            else
+                DespawnSummon(summoned->GetObjectGuid());
+        }
     }
 
     void SummonedJustReachedHome(Creature* summoned) override
     {
-        summoned->ForcedDespawn();
+        if (summoned->GetEntry() == NPC_SPIDERLING)
+            DespawnSummon(summoned->GetObjectGuid());
+    }
+
+    void SummonedCreatureDespawn(Creature* summoned) override
+    {
+        m_spiderlings.erase(summoned->GetObjectGuid());
+    }
+
+    bool CanWrap(Unit const& target) const
+    {
+        return m_instance && m_instance->GetData(TYPE_MAEXXNA) == IN_PROGRESS && target.IsPlayer() && target.IsAlive() &&
+            &target != m_creature->GetVictim() && m_creature->IsWithinLOSInMap(&target) &&
+            !target.HasAura(SPELL_WEBWRAP_STUN) && !target.HasAura(SPELL_WEB_WRAP_SUMMON) && !m_wraps.count(target.GetObjectGuid());
+    }
+
+    void BeginWebWrap(Unit& player, Unit& anchor, uint32 pullSpell)
+    {
+        if (!CanWrap(player))
+            return;
+
+        auto const now = m_creature->GetMap()->GetCurrentClockTime();
+        Position const destination(anchor.GetPositionX(), anchor.GetPositionY(), anchor.GetPositionZ(), anchor.GetOrientation());
+        m_wraps.emplace(player.GetObjectGuid(), Wrap{destination, now + WEB_WRAP_PULL_TIMEOUT, ObjectGuid()});
+        if (anchor.CastSpell(&player, pullSpell, TRIGGERED_OLD_TRIGGERED) != SPELL_CAST_OK)
+            ReleaseWebWrap(player.GetObjectGuid(), &player);
+    }
+
+    void ReceiveAIEvent(AIEventType eventType, Unit* /*sender*/, Unit* invoker, uint32 /*miscValue*/) override
+    {
+        if (eventType == AI_EVENT_CUSTOM_A && invoker && invoker->IsPlayer())
+            ReleaseWebWrap(invoker->GetObjectGuid(), invoker);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (!m_wraps.empty())
+            UpdateWebWraps();
+        BossAI::UpdateAI(diff);
+    }
+
+private:
+    void DespawnSummon(ObjectGuid guid)
+    {
+        Map* map = m_creature->GetMap();
+        if (Creature* summon = map->GetCreature(guid); summon && summon->IsTemporarySummon() && !map->IsInRemoveList(summon))
+            static_cast<TemporarySpawn*>(summon)->UnSummon();
+    }
+
+    void ReleaseWebWrap(ObjectGuid guid, Unit* player)
+    {
+        auto wrap = m_wraps.find(guid);
+        if (wrap == m_wraps.end())
+            return;
+
+        ObjectGuid const cocoon = wrap->second.cocoon;
+        m_wraps.erase(wrap);
+        if (player)
+            RemoveWebWrapAuras(*player);
+        if (cocoon)
+            DespawnSummon(cocoon);
+    }
+
+    void ClearEncounterSummons()
+    {
+        while (!m_wraps.empty())
+        {
+            ObjectGuid const guid = m_wraps.begin()->first;
+            ReleaseWebWrap(guid, m_creature->GetMap()->GetPlayer(guid));
+        }
+
+        GuidSet spiderlings;
+        spiderlings.swap(m_spiderlings);
+        for (ObjectGuid guid : spiderlings)
+            DespawnSummon(guid);
+    }
+
+    void UpdateWebWraps()
+    {
+        Map* map = m_creature->GetMap();
+        auto const now = map->GetCurrentClockTime();
+        for (auto it = m_wraps.begin(); it != m_wraps.end();)
+        {
+            auto& [guid, wrap] = *it++;
+            Player* player = map->GetPlayer(guid);
+            if (!player || !player->IsAlive())
+            {
+                ReleaseWebWrap(guid, player);
+                continue;
+            }
+
+            bool const stunned = player->HasAura(SPELL_WEBWRAP_STUN);
+            if (wrap.cocoon)
+            {
+                Creature const* cocoon = map->GetCreature(wrap.cocoon);
+                if (!stunned || !player->HasAura(SPELL_WEB_WRAP_SUMMON) || !cocoon || !cocoon->IsAlive())
+                    ReleaseWebWrap(guid, player);
+                continue;
+            }
+
+            UpdatePendingWrap(guid, wrap, *player, stunned, now);
+        }
+    }
+
+    void UpdatePendingWrap(ObjectGuid guid, Wrap& wrap, Player& player, bool stunned, TimePoint now)
+    {
+        if (wrap.stunned && !stunned)
+        {
+            ReleaseWebWrap(guid, &player);
+            return;
+        }
+
+        wrap.stunned = stunned;
+        auto const& anchor = wrap.anchor;
+        if (stunned && !player.IsBeingTeleported() && player.IsWithinDist3d(anchor.x, anchor.y, anchor.z, WEB_WRAP_ARRIVAL_RADIUS))
+        {
+            // The player owns the cocoon. The original caster receives the summon callback.
+            if (player.CastSpell(nullptr, SPELL_WEB_WRAP_SUMMON, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, m_creature->GetObjectGuid()) != SPELL_CAST_OK || !wrap.cocoon)
+                ReleaseWebWrap(guid, &player);
+        }
+        else if (now >= wrap.deadline)
+        {
+            if (stunned && !wrap.correctedPosition && !player.IsBeingTeleported())
+            {
+                // A missed knockback should still place the wrapped player at the wall.
+                wrap.correctedPosition = true;
+                wrap.deadline = now + WEB_WRAP_TELEPORT_TIMEOUT;
+                player.NearTeleportTo(anchor.x, anchor.y, anchor.z, player.GetOrientation(), true);
+            }
+            else
+                ReleaseWebWrap(guid, &player);
+        }
     }
 };
 
-/*###################
-#   npc_invible_man
-###################*/
-
-// This NPC handles the spell sync between the player that is web wrapped (with a DoT) and the related Web Wrap NPC
 struct npc_invisible_manAI : public ScriptedAI
 {
-    npc_invisible_manAI(Creature* creature) : ScriptedAI(creature)
-    {
-        AddCustomAction(1, true, [&]() { HandleVictimCheck(); });
-        SetReactState(REACT_PASSIVE);
-        Reset();
-    }
-
-    ObjectGuid m_victimGuid;
-
-    void Reset() override
-    {
-        m_victimGuid.Clear();
-    }
-
-    void HandleVictimCheck()
-    {
-        if (Player* victim = m_creature->GetMap()->GetPlayer(m_victimGuid))
-        {
-            if (victim->IsAlive())
-            {
-                // Make the player cast the visual effects spells with a delay to ensure he/she has reach his/her destination
-                victim->CastSpell(nullptr, SPELL_WEB_WRAP_SUMMON, TRIGGERED_OLD_TRIGGERED);
-                DisableTimer(1);
-            }
-            else
-                m_victimGuid.Clear();
-        }
-    };
-
-    // Store the GUID of the player that was pulled for later use
-    void SpellHitTarget(Unit* target, const SpellEntry* spellInfo) override
-    {
-        switch (spellInfo->Id)
-        {
-            case SPELL_WEB_WRAP_200:
-            case SPELL_WEB_WRAP_300:
-            case SPELL_WEB_WRAP_400:
-            case SPELL_WEB_WRAP_500:
-            {
-                m_victimGuid = target->GetObjectGuid();
-                ResetTimer(1, (spellInfo->Id == SPELL_WEB_WRAP_200 ? 5 : 6) * IN_MILLISECONDS);
-                break;
-            }
-            default:
-                break;
-        }
-    }
+    npc_invisible_manAI(Creature* creature) : ScriptedAI(creature) { SetReactState(REACT_PASSIVE); }
 };
 
 // 28673 - Web Wrap
@@ -209,18 +299,19 @@ struct WebWrapMaexxna : public SpellScript
 {
     void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
     {
-        uint32 targetCount = MAX_PLAYERS_WEB_WRAP;
-        std::vector<uint32> targetSpells{ 29280, 29281, 29282, 29283, 29285, 29287 };
+        Unit* caster = spell->GetCaster();
+        auto* maexxna = caster ? dynamic_cast<boss_maexxnaAI*>(caster->AI()) : nullptr;
+        if (!maexxna)
+            return;
+
+        std::array<uint32, 6> anchorSpells{29280, 29281, 29282, 29283, 29285, 29287};
         std::vector<Unit*> unitList;
-        spell->GetCaster()->SelectAttackingTargets(unitList, ATTACKING_TARGET_ALL_SUITABLE, 1, nullptr, SELECT_FLAG_PLAYER | SELECT_FLAG_SKIP_TANK);
+        caster->SelectAttackingTargets(unitList, ATTACKING_TARGET_ALL_SUITABLE, 0, nullptr, SELECT_FLAG_PLAYER | SELECT_FLAG_SKIP_TANK);
+        std::erase_if(unitList, [&](Unit* target) { return !maexxna->CanWrap(*target); });
         std::shuffle(unitList.begin(), unitList.end(), *GetRandomGenerator());
-        unitList.resize(targetCount);
-        for (Unit* target : unitList)
-        {
-            uint32 spellId = targetSpells[urand(0, targetSpells.size() - 1)];
-            targetSpells.erase(std::remove(targetSpells.begin(), targetSpells.end(), spellId), targetSpells.end());
-            target->CastSpell(nullptr, spellId, TRIGGERED_OLD_TRIGGERED);
-        }
+        std::shuffle(anchorSpells.begin(), anchorSpells.end(), *GetRandomGenerator());
+        for (size_t i = 0, count = std::min(unitList.size(), MAX_PLAYERS_WEB_WRAP); i < count; ++i)
+            unitList[i]->CastSpell(nullptr, anchorSpells[i], TRIGGERED_OLD_TRIGGERED);
     }
 };
 
@@ -229,19 +320,26 @@ struct WebWrapMessage : public SpellScript
 {
     void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
     {
-        float dist = spell->GetCaster()->GetDistance(spell->GetUnitTarget(), true, DIST_CALC_NONE);
-        uint32 spellId = 0;
+        Unit* player = spell->GetCaster();
+        Unit* anchor = spell->GetUnitTarget();
+        if (!player || !anchor)
+            return;
+
+        auto* instance = dynamic_cast<instance_naxxramas*>(player->GetInstanceData());
+        Creature* boss = instance ? instance->GetSingleCreatureFromStorage(NPC_MAEXXNA, true) : nullptr;
+        auto* maexxna = boss ? dynamic_cast<boss_maexxnaAI*>(boss->AI()) : nullptr;
+        if (!maexxna)
+            return;
+
+        float const dist = player->GetDistance(anchor, true, DIST_CALC_NONE);
+        uint32 spellId = SPELL_WEB_WRAP_500;
         if (dist <= 20.f)
             spellId = SPELL_WEB_WRAP_200;
         else if (dist <= 30.f)
             spellId = SPELL_WEB_WRAP_300;
         else if (dist <= 40.f)
             spellId = SPELL_WEB_WRAP_400;
-        else
-            spellId = SPELL_WEB_WRAP_500;
-
-        if (spellId)
-            spell->GetUnitTarget()->CastSpell(spell->GetCaster(), spellId, TRIGGERED_OLD_TRIGGERED);
+        maexxna->BeginWebWrap(*player, *anchor, spellId);
     }
 };
 
@@ -258,11 +356,8 @@ struct ClearWebWrap : public SpellScript
             {
                 case SPELL_CLEAR_WEB_WRAP_TARGET:   // Clear Web Wrap (Maexxna: clear effects on player)
                 {
-                    if (unitTarget && unitTarget->GetTypeId() == TYPEID_PLAYER)
-                    {
-                        unitTarget->RemoveAurasDueToSpell(SPELL_WEB_WRAP_SUMMON);   // Web Wrap polymorph
-                        unitTarget->RemoveAurasDueToSpell(SPELL_WEBWRAP_STUN);      // Web Wrap stun and DoT
-                    }
+                    if (unitTarget && unitTarget->IsPlayer())
+                        RemoveWebWrapAuras(*unitTarget);
                     break;
                 }
                 case SPELL_CLEAR_WEB_WRAP_SELF:     // Clear Web Wrap (Maexxna: kill Web Wrap NPC)

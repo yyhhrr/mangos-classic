@@ -72,6 +72,7 @@ enum
 
     NPC_ANUB_REKHAN             = 15956,
     NPC_FAERLINA                = 15953,
+    NPC_MAEXXNA                 = 15952,
     NPC_NAXXRAMAS_CULTIST       = 15980,
     NPC_NAXXRAMAS_ACOLYTE       = 15981,
     NPC_NAXXRAMAS_WORSHIPPER    = 16506,
@@ -266,6 +267,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         bool IsEncounterInProgress() const override;
 
         void OnPlayerEnter(Player* player) override;
+        void OnPlayerLeave(Player* player) override;
         void OnCreatureCreate(Creature* creature) override;
         void OnObjectCreate(GameObject* gameObject) override;
 

@@ -134,12 +134,19 @@ void instance_naxxramas::OnPlayerEnter(Player* player)
     player->SummonCreature(NPC_SAPPHIRON, sapphironPositions[0], sapphironPositions[1], sapphironPositions[2], sapphironPositions[3], TEMPSPAWN_DEAD_DESPAWN, 0);
 }
 
+void instance_naxxramas::OnPlayerLeave(Player* player)
+{
+    if (Creature* maexxna = GetSingleCreatureFromStorage(NPC_MAEXXNA, true); maexxna && maexxna->AI())
+        maexxna->AI()->ReceiveAIEvent(AI_EVENT_CUSTOM_A, player, player, 0);
+}
+
 void instance_naxxramas::OnCreatureCreate(Creature* creature)
 {
     switch (creature->GetEntry())
     {
         case NPC_ANUB_REKHAN:
         case NPC_FAERLINA:
+        case NPC_MAEXXNA:
         case NPC_GLUTH:
         case NPC_THADDIUS:
         case NPC_STALAGG:
@@ -231,6 +238,12 @@ static void SetFaerlinaDoorState(GameObject* door, uint32 encounter)
     door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
 }
 
+static void SetMaexxnaEntranceState(GameObject* door, uint32 faerlina, uint32 maexxna)
+{
+    door->SetGoState(faerlina == DONE && maexxna != IN_PROGRESS ? GO_STATE_ACTIVE : GO_STATE_READY);
+    door->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_NO_INTERACT);
+}
+
 void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
 {
     switch (gameObject->GetEntry())
@@ -250,6 +263,7 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             SetFaerlinaDoorState(gameObject, m_auiEncounter[TYPE_FAERLINA]);
             break;
         case GO_ARAC_MAEX_INNER_DOOR:
+            SetMaexxnaEntranceState(gameObject, m_auiEncounter[TYPE_FAERLINA], m_auiEncounter[TYPE_MAEXXNA]);
             break;
 
         // Plague Quarter
@@ -469,11 +483,16 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
             for (uint32 entry : {GO_ARAC_FAER_WEB, GO_ARAC_FAER_DOOR, GO_ARAC_MAEX_OUTER_DOOR})
                 if (GameObject* door = GetSingleGameObjectFromStorage(entry))
                     SetFaerlinaDoorState(door, data);
+            if (GameObject* door = GetSingleGameObjectFromStorage(GO_ARAC_MAEX_INNER_DOOR))
+                SetMaexxnaEntranceState(door, data, m_auiEncounter[TYPE_MAEXXNA]);
             break;
         case TYPE_MAEXXNA:
+        {
+            bool const newlyCompleted = data == DONE && m_auiEncounter[type] != DONE;
             m_auiEncounter[type] = data;
-            DoUseDoorOrButton(GO_ARAC_MAEX_INNER_DOOR, data);
-            if (data == DONE)
+            if (GameObject* door = GetSingleGameObjectFromStorage(GO_ARAC_MAEX_INNER_DOOR))
+                SetMaexxnaEntranceState(door, m_auiEncounter[TYPE_FAERLINA], data);
+            if (newlyCompleted)
             {
                 DoUseDoorOrButton(GO_ARAC_EYE_RAMP);
                 DoUseDoorOrButton(GO_ARAC_EYE_BOSS);
@@ -482,6 +501,7 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 m_tauntTimer = 5000;
             }
             break;
+        }
         case TYPE_NOTH:
             m_auiEncounter[type] = data;
             DoUseDoorOrButton(GO_PLAG_NOTH_ENTRY_DOOR);
