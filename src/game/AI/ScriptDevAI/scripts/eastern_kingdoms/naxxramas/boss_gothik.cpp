@@ -52,16 +52,10 @@ enum
     SPELL_SHADOWBOLT            = 29317,
     SPELL_IMMUNE_ALL            = 29230,            // Cast during balcony phase to make Gothik unattackable
 
-    SPELL_RESET_GOTHIK_EVENT    = 28035,
-
     // Spectral side spells
     SPELL_SUMMON_SPECTRAL_TRAINEE   = 27921,
     SPELL_SUMMON_SPECTRAL_KNIGHT    = 27932,
     SPELL_SUMMON_SPECTRAL_RIVENDARE = 27939,
-    SPELL_CHECK_SPECTRAL_SIDE       = 28749,
-
-    // Unrelenting side spell
-    SPELL_CHECK_UNRELENTING_SIDE    = 29875,
 };
 
 enum GothikActions
@@ -74,6 +68,7 @@ enum GothikActions
     GOTHIK_SUMMON_DEATH_KNIGHT,
     GOTHIK_SUMMON_RIDER,
     GOTHIK_SPEECH,
+    GOTHIK_CHECK_ROOM,
 };
 
 struct boss_gothikAI : public BossAI
@@ -82,6 +77,7 @@ struct boss_gothikAI : public BossAI
         m_speechStep(0), m_teleportCount(0)
     {
         SetDataType(TYPE_GOTHIK);
+        AddRespawnOnEvade(30s);
         AddOnKillText(SAY_KILL);
         AddOnDeathText(SAY_DEATH);
         AddTimerlessCombatAction(GOTHIK_STOP_TELE, true);
@@ -90,6 +86,7 @@ struct boss_gothikAI : public BossAI
         AddCustomAction(GOTHIK_SUMMON_RIDER, true, [&]() { StartRiderSummons(); });
         AddCombatAction(GOTHIK_TELEPORT, true);
         AddCustomAction(GOTHIK_GROUND_PHASE, true, [&]() { HandleGroundPhase(); });
+        AddCustomAction(GOTHIK_CHECK_ROOM, true, [&]() { CheckRoom(); });
         AddCustomAction(GOTHIK_SPEECH, true, [&]()
         {
             switch (m_speechStep)
@@ -110,8 +107,6 @@ struct boss_gothikAI : public BossAI
 
     instance_naxxramas* m_instance;
 
-    GuidVector m_summonedAddGuids;
-
     uint8 m_phase;
     uint8 m_speechStep;
     uint8 m_teleportCount;
@@ -131,13 +126,13 @@ struct boss_gothikAI : public BossAI
         SetCombatMovement(false);
         SetReactState(REACT_PASSIVE);
         SetCombatScriptStatus(false);
-
-        // Despawn Adds
-        DespawnGuids(m_summonedAddGuids);
     }
 
     void HandleGroundPhase()
     {
+        if (m_instance)
+            m_instance->StopGothikWaves();
+
         m_creature->CastSpell(nullptr, SPELL_TELEPORT_RIGHT, TRIGGERED_OLD_TRIGGERED);
         m_phase = m_instance ? PHASE_TELEPORTING : PHASE_STOP_TELEPORTING;
 
@@ -154,8 +149,10 @@ struct boss_gothikAI : public BossAI
         m_creature->SetInCombatWithZone();
         SetRangedMode(true, 100.f, TYPE_FULL_CASTER);
         AttackClosestEnemy();
-        ResetCombatAction(GOTHIK_TELEPORT, 20s);
+        if (m_instance)
+            ResetCombatAction(GOTHIK_TELEPORT, 20s);
         AddInitialCooldowns();
+        CheckRoom();
     }
 
     void Aggro(Unit* /*who*/) override
@@ -177,67 +174,46 @@ struct boss_gothikAI : public BossAI
         ResetTimer(GOTHIK_SUMMON_DEATH_KNIGHT, 49s);
         ResetTimer(GOTHIK_SUMMON_RIDER, 104s);
         ResetTimer(GOTHIK_GROUND_PHASE, 4min + 34s);
+        if (m_instance)
+            ResetTimer(GOTHIK_CHECK_ROOM, 1s);
     }
 
-    bool IsCentralDoorClosed() const
+    void OpenCentralGate()
     {
-        return m_instance && m_instance->GetData(TYPE_GOTHIK) != SPECIAL;
-    }
-
-    void ProcessCentralDoor()
-    {
-        if (IsCentralDoorClosed())
-        {
+        m_phase = PHASE_STOP_TELEPORTING;
+        DisableCombatAction(GOTHIK_TELEPORT);
+        DisableCombatAction(GOTHIK_STOP_TELE);
+        if (m_instance && m_instance->GetData(TYPE_GOTHIK) == IN_PROGRESS)
             m_instance->SetData(TYPE_GOTHIK, SPECIAL);
-        }
     }
 
-    bool HasPlayersInLeftSide() const
+    void CheckRoom()
     {
-        Map::PlayerList const& players = m_instance->instance->GetPlayers();
+        if (!m_instance || !m_creature->IsAlive() || !m_creature->IsInCombat())
+            return;
 
-        if (players.isEmpty())
-            return false;
-
-        for (const auto& playerGuid : players)
+        bool livingSideOccupied = false;
+        bool spectralSideOccupied = false;
+        for (auto const& playerRef : m_creature->GetMap()->GetPlayers())
         {
-            if (Player* player = playerGuid.getSource())
+            if (Player const* player = playerRef.getSource())
             {
-                if (!m_instance->IsInRightSideGothikArea(player) && player->IsAlive())
-                    return true;
+                GothikSide const side = m_instance->GetGothikPlayerSide(*player);
+                livingSideOccupied |= side == GothikSide::Living;
+                spectralSideOccupied |= side == GothikSide::Spectral;
             }
         }
 
-        return false;
-    }
-
-    void EnterEvadeMode() override
-    {
-        BossAI::EnterEvadeMode();
-        DoCastSpellIfCan(nullptr, SPELL_RESET_GOTHIK_EVENT, CAST_TRIGGERED); // Prevent more adds from spawing
-
-        m_creature->SetRespawnDelay(30, true);
-        m_creature->ForcedDespawn();
-    }
-
-    void JustSummoned(Creature* summoned) override
-    {
-        if (HasPlayersInLeftSide())
-            summoned->SetInCombatWithZone();
-        m_summonedAddGuids.push_back(summoned->GetObjectGuid());
-    }
-
-    void SummonedCreatureJustDied(Creature* summoned) override
-    {
-        switch (summoned->GetEntry())
+        if (!livingSideOccupied && !spectralSideOccupied)
         {
-            // Wrong caster, it expected to be pSummoned.
-            // Mangos deletes the spell event at caster death, so for delayed spell like this
-            // it's just a workaround. Does not affect other than the visual though (+ spell takes longer to "travel")
-            case NPC_UNREL_TRAINEE:         summoned->CastSpell(nullptr, SPELL_A_TO_ANCHOR_1, TRIGGERED_OLD_TRIGGERED); break;
-            case NPC_UNREL_DEATH_KNIGHT:    summoned->CastSpell(nullptr, SPELL_B_TO_ANCHOR_1, TRIGGERED_OLD_TRIGGERED); break;
-            case NPC_UNREL_RIDER:           summoned->CastSpell(nullptr, SPELL_C_TO_ANCHOR_1, TRIGGERED_OLD_TRIGGERED); break;
+            EnterEvadeMode();
+            return;
         }
+
+        if (m_phase == PHASE_TELEPORTING && (!livingSideOccupied || !spectralSideOccupied))
+            OpenCentralGate();
+
+        ResetTimer(GOTHIK_CHECK_ROOM, 1s);
     }
 
     void StartTraineeSummons()
@@ -255,86 +231,58 @@ struct boss_gothikAI : public BossAI
         m_creature->CastSpell(nullptr, SPELL_SUMMON_MOUNTED_KNIGHT_PERIODIC, TRIGGERED_IGNORE_CURRENT_CASTED_SPELL);
     }
 
-    void HandleOpenGates()
-    {
-        ProcessCentralDoor();
-        Map::PlayerList const& players = m_instance->instance->GetPlayers();
-        for (const auto& playerRef : players)
-        {
-            if (Player* player = playerRef.getSource())
-            {
-                for (ObjectGuid guid : m_summonedAddGuids)
-                {
-                    if (Creature* add = m_creature->GetMap()->GetCreature(guid))
-                    {
-                        // attack other side
-                        if (add->IsAlive() && m_instance->IsInRightSideGothikArea(player) != m_instance->IsInRightSideGothikArea(add))
-                        {
-                            add->AddThreat(player);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (ObjectGuid guid : m_summonedAddGuids)
-        {
-            if (Creature* add = m_creature->GetMap()->GetCreature(guid))
-            {
-                if (add->IsAlive() && !add->GetVictim()) // spawn that doesnt have target - attack closest
-                    add->AI()->AttackClosestEnemy();
-            }
-        }
-    }
-
-    std::chrono::milliseconds GetSubsequentActionTimer(uint32 action)
-    {
-        switch (action)
-        {
-            case GOTHIK_TELEPORT: return 20s;
-        }
-        return 0s;
-    }
-
     void ExecuteAction(uint32 action) override
     {
-        switch (action)
+        if (m_phase != PHASE_TELEPORTING || !m_instance)
+            return;
+
+        if (m_creature->GetHealthPercent() <= 30.f)
         {
-            case GOTHIK_STOP_TELE:
-            {
-                if (m_teleportCount >= 4 || m_creature->GetHealthPercent() <= 30.0f)
-                {
-                    m_phase = PHASE_STOP_TELEPORTING;
-                    HandleOpenGates();
-                    DisableCombatAction(action);
-                }
-                return;
-            }
-            case GOTHIK_TELEPORT:
-            {
-                uint32 teleportSpell = m_instance->IsInRightSideGothikArea(m_creature) ? SPELL_TELEPORT_LEFT : SPELL_TELEPORT_RIGHT;
-                if (DoCastSpellIfCan(nullptr, teleportSpell) == CAST_OK)
-                {
-                    ++m_teleportCount;
-                    break;
-                }
-                return;
-            }
+            OpenCentralGate();
+            return;
         }
-        ResetCombatAction(action, GetSubsequentActionTimer(action));
+        if (action != GOTHIK_TELEPORT)
+            return;
+
+        uint32 const teleport = m_instance->IsInRightSideGothikArea(*m_creature) ? SPELL_TELEPORT_LEFT : SPELL_TELEPORT_RIGHT;
+        if (DoCastSpellIfCan(nullptr, teleport) != CAST_OK)
+            return;
+
+        if (++m_teleportCount >= 4)
+            OpenCentralGate();
+        else
+            ResetCombatAction(GOTHIK_TELEPORT, 20s);
     }
 };
+
+static void CastGothikSoulHop(Spell* spell, Unit* caster, uint32 nextSpell, Unit* target = nullptr)
+{
+    if (!caster || !nextSpell)
+        return;
+
+    auto* instance = dynamic_cast<instance_naxxramas*>(caster->GetInstanceData());
+    uint64 const attempt = spell->GetScriptValue();
+    if (!instance || !instance->CanContinueGothikSoul(attempt))
+        return;
+
+    SpellCastArgs args;
+    if (target)
+        args.SetTarget(target);
+    args.SetScriptValue(attempt);
+    caster->CastSpell(args, nextSpell, TRIGGERED_OLD_TRIGGERED);
+}
 
 // 27892, 27928, 27935 - To Anchor 1
 struct ToAnchorOne : public SpellScript
 {
+    void OnInit(Spell* spell) const override
+    {
+        spell->SetMaxAffectedTargets(1);
+    }
+
     void OnEffectExecute(Spell* spell, SpellEffectIndex effIdx) const override
     {
         if (effIdx != EFFECT_INDEX_0 || !spell->GetUnitTarget())
-            return;
-
-        instance_naxxramas* instance = dynamic_cast<instance_naxxramas*>(spell->GetCaster()->GetInstanceData());
-        if (!instance)
             return;
 
         uint32 nextAnchor = 0;
@@ -345,8 +293,7 @@ struct ToAnchorOne : public SpellScript
             case SPELL_C_TO_ANCHOR_1: nextAnchor = SPELL_C_TO_ANCHOR_2; break;
         }
 
-        if (nextAnchor)
-            spell->GetUnitTarget()->CastSpell(nullptr, nextAnchor, TRIGGERED_OLD_TRIGGERED);
+        CastGothikSoulHop(spell, spell->GetUnitTarget(), nextAnchor);
     }
 };
 
@@ -363,10 +310,6 @@ struct ToAnchorTwo : public SpellScript
         if (effIdx != EFFECT_INDEX_0 || !spell->GetUnitTarget())
             return;
 
-        instance_naxxramas* instance = dynamic_cast<instance_naxxramas*>(spell->GetCaster()->GetInstanceData());
-        if (!instance)
-            return;
-
         uint32 choiceId = 0;
         switch (spell->m_spellInfo->Id)
         {
@@ -375,8 +318,7 @@ struct ToAnchorTwo : public SpellScript
             case SPELL_C_TO_ANCHOR_2: choiceId = SPELL_CHOOSE_RANDOM_SKULL_PILE_C; break;
         }
 
-        if (choiceId)
-            spell->GetUnitTarget()->CastSpell(nullptr, choiceId, TRIGGERED_OLD_TRIGGERED);
+        CastGothikSoulHop(spell, spell->GetUnitTarget(), choiceId);
     }
 };
 
@@ -401,8 +343,7 @@ struct ChooseRandomSkullPile : public SpellScript
             case SPELL_CHOOSE_RANDOM_SKULL_PILE_C: nextAnchor = SPELL_C_TO_SKULL; break;
         }
 
-        if (nextAnchor)
-            spell->GetCaster()->CastSpell(spell->GetUnitTarget(), nextAnchor, TRIGGERED_OLD_TRIGGERED);
+        CastGothikSoulHop(spell, spell->GetCaster(), nextAnchor, spell->GetUnitTarget());
     }
 };
 
@@ -414,12 +355,7 @@ struct AnchorToSkull : public SpellScript
         if (effIdx != EFFECT_INDEX_0 || !spell->GetUnitTarget())
             return;
 
-        instance_naxxramas* instance = dynamic_cast<instance_naxxramas*>(spell->GetCaster()->GetInstanceData());
-        if (!instance)
-            return;
-
         uint32 summonSpellId = 0;
-        uint32 summonSpellId2 = 0;
         switch (spell->m_spellInfo->Id)
         {
             case SPELL_A_TO_SKULL: summonSpellId = SPELL_SUMMON_SPECTRAL_TRAINEE; break;
@@ -427,8 +363,7 @@ struct AnchorToSkull : public SpellScript
             case SPELL_C_TO_SKULL: summonSpellId = SPELL_SUMMON_SPECTRAL_RIVENDARE; break;
         }
 
-        if (summonSpellId)
-            spell->GetUnitTarget()->CastSpell(nullptr, summonSpellId, TRIGGERED_OLD_TRIGGERED);
+        CastGothikSoulHop(spell, spell->GetUnitTarget(), summonSpellId);
     }
 };
 
@@ -436,79 +371,20 @@ struct AnchorToSkull : public SpellScript
 // 29875 - Check Unrelenting Side
 struct CheckGothikSide : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
+    void OnCast(Spell* spell) const override
     {
-        if (Unit* caster = spell->GetCaster())
-        {
-            if (instance_naxxramas* instance = (instance_naxxramas*)caster->GetInstanceData())
-            {
-                // If central gate is open, attack any one (central gate is only closed during IN_PROGRESS)
-                if (instance->GetData(TYPE_GOTHIK) != IN_PROGRESS)
-                {
-                    static_cast<Creature*>(caster)->SetInCombatWithZone();
-                    caster->AI()->AttackClosestEnemy();
-                }
-                // Else look for a target in the side the summoned NPC is
-                else
-                {
-                    Map::PlayerList const& playersList = instance->instance->GetPlayers();
-                    if (playersList.isEmpty())
-                        return;
-
-                    for (const auto& playerInList : playersList)
-                    {
-                        if (Player* player = playerInList.getSource())
-                        {
-                            if (!player->IsAlive())
-                                return;
-
-                            if (spell->m_spellInfo->Id == SPELL_CHECK_UNRELENTING_SIDE && instance->IsInRightSideGothikArea(player))
-                                caster->AI()->AttackClosestEnemy();
-                            else if (spell->m_spellInfo->Id == SPELL_CHECK_SPECTRAL_SIDE && !instance->IsInRightSideGothikArea(player))
-                                caster->AI()->AttackClosestEnemy();
-                            else
-                                return;
-                        }
-                    }
-                }
-            }
-        }
+        if (Unit* caster = spell->GetCaster(); caster && caster->IsCreature())
+            if (auto* instance = dynamic_cast<instance_naxxramas*>(caster->GetInstanceData()))
+                instance->EngageGothikAdd(*static_cast<Creature*>(caster));
     }
 };
 
-// 28781 - Spectral Side Assault
-// 29874 - Unrelenting Side Assault
-struct GothikSideAssault : public SpellScript
+// 27831 - Shadow Bolt Volley
+struct UnrelentingRiderVolley : public SpellScript
 {
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /* effIdx */) const override
+    bool OnCheckTarget(Spell const* /*spell*/, Unit* target, SpellEffectIndex /*effIdx*/) const override
     {
-        if (Unit* unitTarget = spell->GetUnitTarget())
-        {
-            if (instance_naxxramas* instance = (instance_naxxramas*)unitTarget->GetInstanceData())
-            {
-                // If for some reason one ore more creatures are not in combat when the central gates open
-                // Set them in combat with zone
-                if (!unitTarget->IsInCombat() && unitTarget->IsCreature())
-                {
-                    static_cast<Creature*>(unitTarget)->SetInCombatWithZone();
-                    unitTarget->AI()->AttackClosestEnemy();
-                }
-            }
-        }
-    }
-};
-
-// 28035 - Reset Gothik Event
-struct ResetGothikEvent : public SpellScript
-{
-    void OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
-    {
-        Unit* target = spell->GetUnitTarget();
-        if (!target->IsCreature())
-            return;
-        target->RemoveAurasDueToSpell(SPELL_SUMMON_TRAINEE_PERIODIC);
-        target->RemoveAurasDueToSpell(SPELL_SUMMON_KNIGHT_PERIODIC);
-        target->RemoveAurasDueToSpell(SPELL_SUMMON_MOUNTED_KNIGHT_PERIODIC);
+        return target->HasAura(27825); // Shadow Mark
     }
 };
 
@@ -546,7 +422,6 @@ void AddSC_boss_gothik()
     RegisterSpellScript<ChooseRandomSkullPile>("spell_choose_random_skull_pile");
     RegisterSpellScript<AnchorToSkull>("spell_anchor_to_skull");
     RegisterSpellScript<CheckGothikSide>("spell_check_gothik_side");
-    RegisterSpellScript<GothikSideAssault>("spell_gothik_side_assault");
-    RegisterSpellScript<ResetGothikEvent>("spell_reset_gothik_event");
+    RegisterSpellScript<UnrelentingRiderVolley>("spell_unrelenting_rider_volley");
     RegisterSpellScript<ShadowboltGothik>("spell_shadowbolt_gothik");
 }

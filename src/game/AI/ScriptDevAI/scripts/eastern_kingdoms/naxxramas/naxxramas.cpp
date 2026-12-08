@@ -24,6 +24,7 @@ EndScriptData
 */
 
 #include "AI/ScriptDevAI/include/sc_common.h"
+#include "Entities/TemporarySpawn.h"
 #include "Maps/SpawnGroup.h"
 #include "naxxramas.h"
 
@@ -203,18 +204,17 @@ void instance_naxxramas::OnCreatureCreate(Creature* creature)
             if (creature->GetDbGuid())
                 m_razuviousUnderstudies.insert(creature->GetObjectGuid());
             break;
-        case NPC_SUB_BOSS_TRIGGER:  m_gothikTriggerList.push_back(creature->GetObjectGuid()); break;
+        case NPC_SUB_BOSS_TRIGGER:  m_gothikTriggerList.insert(creature->GetObjectGuid()); break;
         case NPC_TESLA_COIL:        m_thaddiusTeslaCoilList.push_back(creature->GetObjectGuid()); break;
         case NPC_UNREL_TRAINEE:
         case NPC_UNREL_DEATH_KNIGHT:
         case NPC_UNREL_RIDER:
-            m_unrelentingSideList.push_back(creature->GetObjectGuid());
-            break;
         case NPC_SPECT_TRAINEE:
         case NPC_SPECT_DEATH_KNIGHT:
         case NPC_SPECT_RIDER:
         case NPC_SPECT_HORSE:
-            m_spectralSideList.push_back(creature->GetObjectGuid());
+            if (creature->IsTemporarySummon())
+                m_gothikAdds.insert(creature->GetObjectGuid());
             break;
         case NPC_SOUL_WEAVER:
         case NPC_UNSTOPPABLE_ABOM:
@@ -314,10 +314,10 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
             SetGothikEntranceState(gameObject, m_auiEncounter[TYPE_RAZUVIOUS], m_auiEncounter[TYPE_GOTHIK]);
             break;
         case GO_MILI_GOTH_EXIT_GATE:
-            if (m_auiEncounter[TYPE_GOTHIK] == DONE)
-                gameObject->SetGoState(GO_STATE_ACTIVE);
+            SetEncounterDoorState(gameObject, m_auiEncounter[TYPE_GOTHIK] == DONE);
             break;
         case GO_MILI_GOTH_COMBAT_GATE:
+            SetEncounterDoorState(gameObject, m_auiEncounter[TYPE_GOTHIK] != IN_PROGRESS);
             break;
         case GO_MILI_HORSEMEN_DOOR:
             if (m_auiEncounter[TYPE_GOTHIK] == DONE)
@@ -404,6 +404,17 @@ void instance_naxxramas::OnObjectCreate(GameObject* gameObject)
     m_goEntryGuidStore[gameObject->GetEntry()] = gameObject->GetObjectGuid();
 }
 
+static uint32 GetGothikSoulSpell(uint32 entry)
+{
+    switch (entry)
+    {
+        case NPC_UNREL_TRAINEE:      return SPELL_A_TO_ANCHOR_1;
+        case NPC_UNREL_DEATH_KNIGHT: return SPELL_B_TO_ANCHOR_1;
+        case NPC_UNREL_RIDER:        return SPELL_C_TO_ANCHOR_1;
+        default:                    return 0;
+    }
+}
+
 void instance_naxxramas::OnCreatureDeath(Creature* creature)
 {
     switch (creature->GetEntry())
@@ -424,27 +435,28 @@ void instance_naxxramas::OnCreatureDeath(Creature* creature)
             m_zombieChowList.remove(creature->GetObjectGuid());
             break;
         case NPC_UNREL_TRAINEE:
-            creature->CastSpell(nullptr, SPELL_A_TO_ANCHOR_1, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, creature->GetObjectGuid());
-            m_unrelentingSideList.remove(creature->GetObjectGuid());
-            creature->ForcedDespawn(4000);
-            break;
         case NPC_UNREL_DEATH_KNIGHT:
-            creature->CastSpell(nullptr, SPELL_B_TO_ANCHOR_1, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, creature->GetObjectGuid());
-            m_unrelentingSideList.remove(creature->GetObjectGuid());
-            creature->ForcedDespawn(4000);
-            break;
         case NPC_UNREL_RIDER:
-            creature->CastSpell(nullptr, SPELL_C_TO_ANCHOR_1, TRIGGERED_OLD_TRIGGERED, nullptr, nullptr, creature->GetObjectGuid());
-            m_unrelentingSideList.remove(creature->GetObjectGuid());
-            creature->ForcedDespawn(4000);
-            break;
         case NPC_SPECT_TRAINEE:
         case NPC_SPECT_DEATH_KNIGHT:
         case NPC_SPECT_RIDER:
         case NPC_SPECT_HORSE:
-            m_spectralSideList.remove(creature->GetObjectGuid());
-            creature->ForcedDespawn(4000);
+        {
+            if (!m_gothikAdds.erase(creature->GetObjectGuid()))
+                break;
+
+            if (uint32 const spell = GetGothikSoulSpell(creature->GetEntry()); spell && CanContinueGothikSoul(m_gothikAttempt))
+            {
+                SpellCastArgs args;
+                args.SetScriptValue(m_gothikAttempt);
+                creature->CastSpell(args, spell, TRIGGERED_OLD_TRIGGERED);
+                // The first soul missile can cross the room after the gate opens.
+                creature->ForcedDespawn(8000);
+            }
+            else
+                creature->ForcedDespawn(4000);
             break;
+        }
         case NPC_SOLDIER_FROZEN:
         case NPC_UNSTOPPABLE_ABOM:
         case NPC_SOUL_WEAVER:
@@ -586,41 +598,42 @@ void instance_naxxramas::SetData(uint32 type, uint32 data)
                 SetGothikEntranceState(gate, data, m_auiEncounter[TYPE_GOTHIK]);
             break;
         case TYPE_GOTHIK:
+        {
+            uint32 const previous = m_auiEncounter[type];
+            if (data == IN_PROGRESS && previous != IN_PROGRESS)
+                ++m_gothikAttempt;
             m_auiEncounter[type] = data;
             if (GameObject* gate = GetSingleGameObjectFromStorage(GO_MILI_GOTH_ENTRY_GATE))
                 SetGothikEntranceState(gate, m_auiEncounter[TYPE_RAZUVIOUS], data);
-            switch (data)
+            if (GameObject* gate = GetSingleGameObjectFromStorage(GO_MILI_GOTH_COMBAT_GATE))
+                SetEncounterDoorState(gate, data != IN_PROGRESS);
+            if (GameObject* gate = GetSingleGameObjectFromStorage(GO_MILI_GOTH_EXIT_GATE))
+                SetEncounterDoorState(gate, data == DONE);
+
+            if (data == FAIL)
             {
-                case IN_PROGRESS:
-                    DoUseDoorOrButton(GO_MILI_GOTH_COMBAT_GATE);
-                    break;
-                case SPECIAL:
-                    DoUseDoorOrButton(GO_MILI_GOTH_COMBAT_GATE);
-                    for (auto& spectralGuid : m_spectralSideList)
-                    {
-                        if (Creature* spectral = instance->GetCreature(spectralGuid))
-                            spectral->CastSpell(nullptr, SPELL_SPECTRAL_ASSAULT, TRIGGERED_OLD_TRIGGERED);
-                    }
-                    for (auto& unrelentingGuid : m_unrelentingSideList)
-                    {
-                        if (Creature* unrelenting = instance->GetCreature(unrelentingGuid))
-                            unrelenting->CastSpell(nullptr, SPELL_UNRELENTING_ASSAULT, TRIGGERED_OLD_TRIGGERED);
-                    }
-                    break;
-                case FAIL:
-                    if (m_auiEncounter[type] == IN_PROGRESS)
-                        DoUseDoorOrButton(GO_MILI_GOTH_COMBAT_GATE);
-                    break;
-                case DONE:
-                    DoUseDoorOrButton(GO_MILI_GOTH_EXIT_GATE);
+                StopGothikWaves();
+                GuidSet adds;
+                adds.swap(m_gothikAdds);
+                for (ObjectGuid guid : adds)
+                    if (Creature* add = instance->GetCreature(guid); add && add->IsTemporarySummon() && !instance->IsInRemoveList(add))
+                        static_cast<TemporarySpawn*>(add)->UnSummon();
+            }
+            if (data != previous && (data == SPECIAL || data == DONE))
+            {
+                for (ObjectGuid guid : m_gothikAdds)
+                    if (Creature* add = instance->GetCreature(guid))
+                        EngageGothikAdd(*add);
+
+                if (data == DONE)
+                {
+                    StopGothikWaves();
                     DoUseDoorOrButton(GO_MILI_HORSEMEN_DOOR);
-                    // Open the central gate if Gothik is defeated before doing so
-                    if (m_auiEncounter[type] == IN_PROGRESS)
-                        DoUseDoorOrButton(GO_MILI_GOTH_COMBAT_GATE);
                     StartNextDialogueText(NPC_THANE);
-                    break;
+                }
             }
             break;
+        }
         case TYPE_FOUR_HORSEMEN:
         {
             // Skip if already set
@@ -1028,14 +1041,76 @@ void instance_naxxramas::Update(uint32 diff)
     DialogueUpdate(diff);
 }
 
-// Right is right side from gothik (eastern), i.e. right is living and left is spectral
-bool instance_naxxramas::IsInRightSideGothikArea(Unit* unit)
+bool instance_naxxramas::IsInRightSideGothikArea(Unit const& unit)
 {
     if (GameObject* combatGate = GetSingleGameObjectFromStorage(GO_MILI_GOTH_COMBAT_GATE))
-        return (combatGate->GetPositionY() >= unit->GetPositionY());
+        return unit.GetPositionY() <= combatGate->GetPositionY();
 
-    script_error_log("left/right side check, Gothik combat area failed.");
-    return true;
+    return unit.GetPositionY() <= -3360.78f;
+}
+
+GothikSide instance_naxxramas::GetGothikPlayerSide(Player const& player)
+{
+    if (!player.IsAlive() || !player.IsInWorld() || player.IsGameMaster())
+        return GothikSide::Outside;
+
+    // Exclude the approach and exit corridors, the balcony and the floor above.
+    if (player.GetPositionX() < 2633.f || player.GetPositionX() > 2751.f ||
+        player.GetPositionY() < -3437.f || player.GetPositionY() > -3302.f ||
+        player.GetPositionZ() < 264.f || player.GetPositionZ() > 277.f)
+        return GothikSide::Outside;
+
+    return IsInRightSideGothikArea(player) ? GothikSide::Living : GothikSide::Spectral;
+}
+
+void instance_naxxramas::EngageGothikAdd(Creature& add)
+{
+    uint32 const state = m_auiEncounter[TYPE_GOTHIK];
+    if (!add.IsAlive() || !add.AI() || (state != IN_PROGRESS && state != SPECIAL && state != DONE))
+        return;
+
+    GothikSide const addSide = IsInRightSideGothikArea(add) ? GothikSide::Living : GothikSide::Spectral;
+    Player* nearest = nullptr;
+    float nearestDistance = 0.f;
+
+    for (auto const& playerRef : instance->GetPlayers())
+    {
+        Player* player = playerRef.getSource();
+        if (!player)
+            continue;
+        GothikSide const side = GetGothikPlayerSide(*player);
+        if (side == GothikSide::Outside || (state == IN_PROGRESS && side != addSide) || !add.CanAttack(player))
+            continue;
+
+        float const distance = add.GetDistance(player);
+        if (!nearest || distance < nearestDistance)
+        {
+            nearest = player;
+            nearestDistance = distance;
+        }
+    }
+
+    if (nearest && nearest != add.GetVictim())
+        add.AI()->AttackStart(nearest);
+}
+
+void instance_naxxramas::StopGothikWaves()
+{
+    for (ObjectGuid guid : m_gothikTriggerList)
+    {
+        if (Creature* trigger = instance->GetCreature(guid))
+        {
+            trigger->RemoveAurasDueToSpell(SPELL_SUMMON_TRAINEE_PERIODIC);
+            trigger->RemoveAurasDueToSpell(SPELL_SUMMON_KNIGHT_PERIODIC);
+            trigger->RemoveAurasDueToSpell(SPELL_SUMMON_MOUNTED_KNIGHT_PERIODIC);
+        }
+    }
+}
+
+bool instance_naxxramas::CanContinueGothikSoul(uint64 attempt) const
+{
+    uint32 const state = m_auiEncounter[TYPE_GOTHIK];
+    return attempt && attempt == m_gothikAttempt && (state == IN_PROGRESS || state == SPECIAL || state == DONE);
 }
 
 void instance_naxxramas::DoTaunt()

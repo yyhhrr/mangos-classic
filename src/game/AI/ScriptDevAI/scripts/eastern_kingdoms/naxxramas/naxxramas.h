@@ -199,9 +199,6 @@ enum
     SPELL_SUMMON_KNIGHT_PERIODIC         = 28009,                    // Triggers 28008 every 25s
     SPELL_SUMMON_MOUNTED_KNIGHT_PERIODIC = 28011,                    // Triggers 28010 every 30s
     
-    SPELL_SPECTRAL_ASSAULT      = 28781,
-    SPELL_UNRELENTING_ASSAULT   = 29874,
-
     EVENT_ID_DECIMATE           = 10495,
     EVENT_CLEAR_SHACKLES        = 10536,
     EVENT_GUARDIAN_SHACKLE      = 10537,
@@ -232,6 +229,13 @@ enum GothikSpellDummy
     SPELL_CHOOSE_RANDOM_SKULL_PILE_A = 27896,
     SPELL_CHOOSE_RANDOM_SKULL_PILE_B = 27930,
     SPELL_CHOOSE_RANDOM_SKULL_PILE_C = 27938,
+};
+
+enum class GothikSide : uint8
+{
+    Outside,
+    Living,
+    Spectral,
 };
 
 enum GothikSummonFlag {
@@ -295,7 +299,11 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         void Update(const uint32 diff) override;
 
         // Gothik
-        bool IsInRightSideGothikArea(Unit* unit);
+        bool IsInRightSideGothikArea(Unit const& unit);
+        GothikSide GetGothikPlayerSide(Player const& player);
+        void EngageGothikAdd(Creature& add);
+        void StopGothikWaves();
+        bool CanContinueGothikSoul(uint64 attempt) const;
 
         // Kel'Thuzad
         void DoTaunt();
@@ -309,13 +317,13 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         std::string m_strInstData;
 
         GuidList m_thaddiusTeslaCoilList;
-        GuidList m_gothikTriggerList;
+        GuidSet m_gothikTriggerList;
         GuidList m_zombieChowList;
         GuidList m_faerlinaFollowersList;
         GuidSet m_faerlinaWorshippers;
         GuidSet m_razuviousUnderstudies;
-        GuidList m_unrelentingSideList;
-        GuidList m_spectralSideList;
+        GuidSet m_gothikAdds;
+        uint64 m_gothikAttempt = 0;
         GuidList m_icrecrownGuardianList;
 
         uint32 m_sapphironSpawnTimer;
