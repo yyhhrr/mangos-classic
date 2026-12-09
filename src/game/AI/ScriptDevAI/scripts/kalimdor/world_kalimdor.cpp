@@ -84,7 +84,6 @@ struct world_map_kalimdor : public ScriptedMap
     ObjectGuid m_omenGuid;
     bool m_omenSummoning;
     std::array<std::vector<ObjectGuid>, MAX_ELEMENTS> m_aElementalRiftGUIDs;
-    uint32 m_uiDronesTimer;
     FeralasFreedomEvent m_freedomEvent;
 
     void Initialize() override
@@ -100,7 +99,6 @@ struct world_map_kalimdor : public ScriptedMap
         b_isOmenSpellCreditDone = false;
         for (auto& riftList : m_aElementalRiftGUIDs)
             riftList.clear();
-        m_uiDronesTimer = 0;
         memset(&m_encounter, 0, sizeof(m_encounter));
     }
 
@@ -400,17 +398,6 @@ struct world_map_kalimdor : public ScriptedMap
                     m_uiOmenMoonlightTimer -= diff;
             }
         }
-        // Used for Hive Tower area trigger in Silithus
-        if (m_uiDronesTimer)
-        {
-            if (m_uiDronesTimer <= diff)
-            {
-                SetData(TYPE_HIVE, NOT_STARTED);
-                m_uiDronesTimer = 0;
-            }
-            else
-                m_uiDronesTimer -= diff;
-        }
     }
 
     void SetData(uint32 uiType, uint32 uiData) override
@@ -490,10 +477,6 @@ struct world_map_kalimdor : public ScriptedMap
             }
             case TYPE_GONG_TIME:
                 // TODO: Handle initial first gong only
-                break;
-            case TYPE_HIVE:
-                if (uiData == IN_PROGRESS)
-                    m_uiDronesTimer = 5 * MINUTE * IN_MILLISECONDS;
                 break;
             case TYPE_FREEDOM_CREATURES:
                 // Anonymous SPECIAL callbacks cannot prove round or actor identity.

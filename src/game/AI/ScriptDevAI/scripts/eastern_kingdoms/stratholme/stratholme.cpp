@@ -161,7 +161,9 @@ void instance_stratholme::OnCreatureCreate(Creature* creature)
 void instance_stratholme::OnObjectCreate(GameObject* go)
 {
     m_goEntryGuidStore[go->GetEntry()] = go->GetObjectGuid();
-    if (go->GetEntry() == GO_GAUNTLET_GATE1) go->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_LOCKED);
+    // Older world databases may lack the initial lock on this gate.
+    if (go->GetEntry() == GO_GAUNTLET_GATE1 && !(go->GetGOInfo()->flags & GO_FLAG_LOCKED))
+        go->SetFlag(GAMEOBJECT_FLAGS, GO_FLAG_LOCKED);
     if (go->GetEntry() == GO_ZIGGURAT_DOOR_1) m_zigguratStorage[0].m_doorGuid = go->GetObjectGuid();
     if (go->GetEntry() == GO_ZIGGURAT_DOOR_2) m_zigguratStorage[1].m_doorGuid = go->GetObjectGuid();
     if (go->GetEntry() == GO_ZIGGURAT_DOOR_3) m_zigguratStorage[2].m_doorGuid = go->GetObjectGuid();
@@ -1247,6 +1249,15 @@ bool instance_stratholme::SpawnSlot(StratholmeSpawn& slot)
         m_internalSpawnKind = 0;
     }
     if (!actor) return false;
+
+    if (!slot.created && (slot.kind == 16 + HALL_OF_LIGHTS || slot.kind == 16 + INNER_BASTION_2))
+    {
+        auto const firstGuard = std::find_if(m_spawns.begin(), m_spawns.end(),
+            [&slot](StratholmeSpawn const& candidate) { return candidate.kind == slot.kind; });
+        if (firstGuard != m_spawns.end() && &*firstGuard == &slot)
+            DoScriptText(ScarletEventYells[slot.kind - 16], actor);
+    }
+
     slot.guid = actor->GetObjectGuid(); slot.created = true; slot.attempts = 0;
     if (slot.kind == 1) { DoOpenSlaughterhouseDoor(true); m_slaughterDoorTimer = 10000; }
     if (slot.kind == 1 || slot.kind == 2 || (slot.kind == 3 && m_slaughterPhase >= 4) || (slot.kind >= 16 && slot.kind <= 24 && slot.kind != 18))
@@ -1406,10 +1417,11 @@ void instance_stratholme::CheckDefenses(Creature* speaker)
         {
             m_defenseTriggered |= 1u << step;
             if (m_legacy) { SaveState(); continue; } // Unknown old Timmy/wave rewards stay settled.
+            bool const summonsScarletGuards = step == HALL_OF_LIGHTS || step == INNER_BASTION_2;
             if (step == BARRICADE || step == STAIRS) DoMoveBackDefenders(step, speaker);
-            else if (step != TIMMY && speaker) DoScriptText(ScarletEventYells[step], speaker);
+            else if (step != TIMMY && !summonsScarletGuards && speaker) DoScriptText(ScarletEventYells[step], speaker);
             if (step == TIMMY) QueueSpawn(16 + step, NPC_TIMMY_THE_CRUEL, scourgeInvaders[0], scourgeInvaders[0]);
-            if (step == HALL_OF_LIGHTS || step == INNER_BASTION_2)
+            if (summonsScarletGuards)
             {
                 uint32 start = step == HALL_OF_LIGHTS ? 0 : 3;
                 for (uint32 i = 0; i < 2; ++i) QueueSpawn(16 + step, step == HALL_OF_LIGHTS ? uint32(NPC_CRIMSON_GALLANT) : i ? uint32(NPC_CRIMSON_SORCERER) : uint32(NPC_CRIMSON_MONK), scarletGuards[start], scarletGuards[start + i + 1]);

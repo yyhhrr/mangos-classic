@@ -26,9 +26,6 @@ enum
     SPELL_OMEN_MOONLIGHT        = 26392,
     MAX_ROCKETS                 = 30,
 
-    // Quest 1126
-    NPC_HIVE_ASHI_DRONES        = 13136,
-
     // Quest 6132
     NPC_HORNIZZ                 = 6019,
 
@@ -45,7 +42,6 @@ enum
 enum Encounters
 {
     TYPE_OMEN               = 0, // Quest 8868
-    TYPE_HIVE               = 1, // Quest 1126
     // TYPE_TETHYR          = 2, // Quest 11198 - tbc+
     TYPE_FREEDOM_CREATURES  = 3, // Quest 2969
     TYPE_GONG_TIME          = 4, // War Effort
@@ -163,8 +159,6 @@ enum SpawnIndexes
     POS_IDX_OMEN_MOVE           = 3,
     POS_IDX_MINION_OMEN_START   = 4,
     POS_IDX_MINION_OMEN_STOP    = 10,
-    POS_IDX_HIVE_DRONES_START   = 11,
-    POS_IDX_HIVE_DRONES_STOP    = 13,
     POS_IDX_MAX
 };
 
@@ -181,9 +175,6 @@ static const float aSpawnLocations[POS_IDX_MAX][4] =
     {7477.750f,  -2849.020f,  464.466f, 0.14f},
     {7507.560f,  -2818.230f,  459.486f, 4.63f},
     {7558.880f,  -2856.770f,  457.684f, 4.31f},
-    {-7185.94f,     443.29f,  26.59f, 4.8458f},         // Hive'Ashi Drones spawn 1, guesswork
-    {-7180.59f,     441.33f,  26.68f, 4.1798f},         // Hive'Ashi Drones spawn 2, guesswork
-    {-7176.63f,     437.42f,  26.84f, 3.9348f},         // Hive'Ashi Drones spawn 3, guesswork
 };
 
 #endif
