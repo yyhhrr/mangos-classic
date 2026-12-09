@@ -323,6 +323,9 @@ class LootTemplate
         uint32 GetMaxLootItems(std::set<LootTemplate const*> ancestors) const;
         uint32 GetMaxLootItemsInList(LootStoreItemList const& entries, bool grouped, std::set<LootTemplate const*> const& ancestors) const;
         void CollectGuaranteedItems(std::set<uint32>& itemIds, std::set<LootTemplate const*> ancestors) const;
+        friend class LootStore;
+        void CollectDropChances(std::unordered_map<uint32, float>& chances, float sourceChance,
+            std::unordered_map<LootTemplate const*, float>& visited) const;
         LootStoreItemList Entries;                          // not grouped only
         LootGroups        Groups;                           // groups have own (optimized) processing, grouped entries go there
 };
@@ -339,7 +342,7 @@ class LootStore
         void LoadAndCollectLootIds(LootIdSet& ids_set);
         void LoadAndCheckReferenceNames();
         bool CheckLootRefs(LootIdSet* ref_set = nullptr); // check existence reference and remove it from ref_set
-        void ReportUnusedIds(LootIdSet const& ids_set) const;
+        void ReportUnusedIds(LootIdSet const& ids_set);
         void ReportNotExistedId(uint32 id) const;
 
         bool HaveLootFor(uint32 loot_id) const;
@@ -347,6 +350,10 @@ class LootStore
         bool HaveQuestLootForPlayer(uint32 loot_id, Player* player) const;
 
         LootTemplate const* GetLootFor(uint32 loot_id) const;
+
+        // Catalog of possible items, using the highest estimated chance from any source.
+        void CollectDropChances(std::unordered_map<uint32, float>& chances, LootIdSet const* roots = nullptr) const;
+        static uint32 GetLoadVersion() { return m_loadVersion; }
 
         char const* GetName() const { return m_name; }
         char const* GetEntryName() const { return m_entryName; }
@@ -360,7 +367,9 @@ class LootStore
         void Clear();
 
     private:
+        static uint32 m_loadVersion;
         LootTemplateMap m_LootTemplates;
+        LootIdSet m_unusedLootIds;
         char const* m_name;
         char const* m_entryName;
         bool m_ratesAllowed;

@@ -230,9 +230,13 @@ LootTemplate const* LootStore::GetLootFor(uint32 loot_id) const
     return &tab->second;
 }
 
+uint32 LootStore::m_loadVersion = 0;
+
 void LootStore::LoadAndCollectLootIds(LootIdSet& ids_set)
 {
     LoadLootTable();
+    m_unusedLootIds.clear();
+    ++m_loadVersion;
 
     for (LootTemplateMap::const_iterator tab = m_LootTemplates.begin(); tab != m_LootTemplates.end(); ++tab)
         ids_set.insert(tab->first);
@@ -290,8 +294,9 @@ bool LootStore::CheckLootRefs(LootIdSet* ref_set /*= nullptr*/)
     return noIssue;
 }
 
-void LootStore::ReportUnusedIds(LootIdSet const& ids_set) const
+void LootStore::ReportUnusedIds(LootIdSet const& ids_set)
 {
+    m_unusedLootIds = ids_set;
     // all still listed ids isn't referenced
     if (!ids_set.empty())
     {
@@ -304,6 +309,14 @@ void LootStore::ReportUnusedIds(LootIdSet const& ids_set) const
 void LootStore::ReportNotExistedId(uint32 id) const
 {
     sLog.outErrorDb("Table '%s' entry %d (%s) not exist but used as loot id in DB.", GetName(), id, GetEntryName());
+}
+
+void LootStore::CollectDropChances(std::unordered_map<uint32, float>& chances, LootIdSet const* roots) const
+{
+    std::unordered_map<LootTemplate const*, float> visited;
+    for (auto const& [id, loot] : m_LootTemplates)
+        if (roots ? roots->count(id) != 0 : m_unusedLootIds.count(id) == 0)
+            loot.CollectDropChances(chances, 100.0f, visited);
 }
 
 bool LootStore::HaveLootFor(uint32 loot_id) const
@@ -1242,6 +1255,53 @@ uint32 LootTemplate::GetMaxLootItems(std::set<LootTemplate const*> ancestors) co
         total = std::min<uint32>(MAX_NR_LOOT_ITEMS, total + slots);
     }
     return total;
+}
+
+void LootTemplate::CollectDropChances(std::unordered_map<uint32, float>& chances, float sourceChance,
+    std::unordered_map<LootTemplate const*, float>& visited) const
+{
+    // Reference chances cannot increase along a path. Ignore cycles and weaker paths.
+    float& bestSource = visited[this];
+    if (sourceChance <= bestSource)
+        return;
+    bestSource = sourceChance;
+
+    auto collect = [&](LootStoreItem const& row, float rowChance)
+    {
+        float const chance = sourceChance * std::min(rowChance, 100.0f) / 100.0f;
+        if (chance <= 0.0f || !row.maxcount)
+            return;
+
+        if (row.mincountOrRef < 0)
+        {
+            if (LootTemplate const* reference = LootTemplates_Reference.GetLootFor(uint32(-int64(row.mincountOrRef))))
+                reference->CollectDropChances(chances, chance, visited);
+        }
+        else if (row.mincountOrRef > 0)
+        {
+            float& best = chances[row.itemid];
+            best = std::max(best, chance);
+        }
+    };
+
+    for (LootStoreItem const& row : Entries)
+        collect(row, row.chance);
+    for (LootGroup const& group : Groups)
+    {
+        float remaining = 100.0f;
+        for (LootStoreItem const& row : group.ExplicitlyChanced)
+        {
+            collect(row, row.chance);
+            if (!row.conditionId && !row.needs_quest)
+                remaining -= row.chance;
+        }
+        if (remaining > 0.0f && !group.EqualChanced.empty())
+        {
+            float const chance = remaining / group.EqualChanced.size();
+            for (LootStoreItem const& row : group.EqualChanced)
+                collect(row, chance);
+        }
+    }
 }
 
 void LootTemplate::CollectGuaranteedItems(std::set<uint32>& itemIds) const

@@ -17,6 +17,7 @@
  */
 
 #include "AuctionHouseBot.h"
+#include "BattleGround/BattleGroundMgr.h"
 #include "Common.h"
 #include "Globals/ObjectMgr.h"
 #include "Log/Log.h"
@@ -25,6 +26,10 @@
 #include "Server/DBCEnums.h"
 #include "SystemConfig.h"
 #include "World/World.h"
+
+#include <limits>
+
+extern LootStore LootTemplates_Reference;
 
 // Format is YYYYMMDDRR where RR is the change in the conf file
 // for that day.
@@ -142,6 +147,7 @@ void AuctionHouseBot::Initialize()
         m_buyValue = GetMinMaxConfig("AuctionHouseBot.Buy.Value", 0, 200, 90);
 
         // overridden items
+        m_itemData.clear();
         auto queryResult = CharacterDatabase.PQuery("SELECT item, value, add_chance, min_amount, max_amount FROM ahbot_items");
         if (queryResult)
         {
@@ -161,7 +167,84 @@ void AuctionHouseBot::Initialize()
     }
 }
 
-void AuctionHouseBot::Update()
+namespace
+{
+bool CanListItem(ItemPrototype const& item)
+{
+    return (item.Bonding == NO_BIND || item.Bonding == BIND_WHEN_EQUIPPED || item.Bonding == BIND_WHEN_USE) &&
+        !(item.Flags & ITEM_FLAG_CONJURED) && !item.Duration && item.GetMaxStackSize() > 0;
+}
+}
+
+void AuctionHouseBot::RefreshDropStock()
+{
+    m_lootLoadVersion = LootStore::GetLoadVersion();
+    std::unordered_map<uint32, float> chances;
+    for (LootStore const* store : { &LootTemplates_Creature, &LootTemplates_Disenchant, &LootTemplates_Fishing,
+        &LootTemplates_Gameobject, &LootTemplates_Item, &LootTemplates_Mail, &LootTemplates_Pickpocketing, &LootTemplates_Skinning })
+        store->CollectDropChances(chances);
+    LootTemplates_Reference.CollectDropChances(chances, &sBattleGroundMgr.GetUsedRefLootIds());
+
+    m_dropStock.clear();
+    for (auto const& [itemId, chance] : chances)
+        if (ItemPrototype const* item = ObjectMgr::GetItemPrototype(itemId); item && CanListItem(*item))
+            m_dropStock.emplace(itemId, 1 + uint32(chance / 25.0f));
+
+    sLog.outString("AHBot drop stock: %zu tradeable loot items", m_dropStock.size());
+}
+
+uint32 AuctionHouseBot::ListItems(AuctionHouseObject& house, AuctionHouseEntry const* houseEntry, ItemPrototype const& prototype,
+    uint32 count, uint32 unitPrice, uint32& listingBudget)
+{
+    uint32 listed = 0;
+    while (listed < count && listingBudget)
+    {
+        uint32 const stack = std::min(count - listed, prototype.GetMaxStackSize());
+        Item* item = Item::CreateItem(prototype.ItemId, stack);
+        if (!item)
+            break;
+
+        uint32 const buyout = uint32(std::min<uint64>(uint64(unitPrice) * stack, MAX_MONEY_AMOUNT));
+        uint32 const bid = uint32(uint64(buyout) * urand(m_auctionBidMin, m_auctionBidMax) / 100);
+        house.AddAuction(houseEntry, item, urand(m_auctionTimeMin, m_auctionTimeMax) * HOUR, bid, buyout);
+        listed += stack;
+        --listingBudget;
+    }
+    return listed;
+}
+
+void AuctionHouseBot::RestockDrops(AuctionHouseObject& house, AuctionHouseEntry const* houseEntry, std::unordered_map<uint32, uint64>& listedItemCounts)
+{
+    // Bound writes per tick and cover missing items before adding extra stock.
+    uint32 listingBudget = 256;
+    for (bool missingOnly : { true, false })
+    {
+        for (auto const& [itemId, stock] : m_dropStock)
+        {
+            if (!listingBudget)
+                return;
+
+            uint64& listed = listedItemCounts[itemId];
+            uint32 target = missingOnly ? 1 : stock;
+            if (m_maxItemCount)
+                target = std::min(target, m_maxItemCount);
+            if (listed >= target)
+                continue;
+
+            ItemPrototype const* prototype = ObjectMgr::GetItemPrototype(itemId);
+            if (!prototype || !CanListItem(*prototype))
+                continue;
+            auto data = m_itemData.find(itemId);
+            if (data != m_itemData.end() && !data->second.Value)
+                continue; // An explicit per-item administrator blacklist.
+            uint32 const value = data == m_itemData.end() ? CalculateBuyoutPrice(prototype, true, true) : data->second.Value;
+            uint32 const unitPrice = std::max(1u, ValueWithVariance(value));
+            listed += ListItems(house, houseEntry, *prototype, target - uint32(listed), unitPrice, listingBudget);
+        }
+    }
+}
+
+void AuctionHouseBot::Update(bool restockDrops)
 {
     if (++m_houseAction >= MAX_AUCTION_HOUSE_TYPE * 2)
         m_houseAction = 0;
@@ -169,22 +252,18 @@ void AuctionHouseBot::Update()
     AuctionHouseType houseType = AuctionHouseType(m_houseAction % MAX_AUCTION_HOUSE_TYPE);
     AuctionHouseEntry const* houseEntry = sAuctionHouseStore.LookupEntry(houseType == AUCTION_HOUSE_ALLIANCE ? 1 : (houseType == AUCTION_HOUSE_HORDE ? 6 : 7));
     AuctionHouseObject* auctionHouse = sAuctionMgr.GetAuctionsMap(houseEntry);
-    if (m_houseAction < MAX_AUCTION_HOUSE_TYPE && urand(0, 99) < m_chanceSell)
+    if (m_houseAction < MAX_AUCTION_HOUSE_TYPE && m_chanceSell > 0)
     {
-	// Lazy-refresh dynamic level
-	if (m_useDynamicMaxLevel)
-	{
-	    uint32 now = time(nullptr);
-	    if (now - m_lastLevelUpdateTime >= m_levelRefreshInterval)
-	    {
-		UpdateDynamicMaxLevel();
-		CalculateItemLevelCap();
-		m_lastLevelUpdateTime = now;
-	    }
-	}
+        bool const randomSale = urand(0, 99) < m_chanceSell;
+        if (!randomSale && !restockDrops)
+            return;
+
+        if (restockDrops && m_lootLoadVersion != LootStore::GetLoadVersion())
+            RefreshDropStock();
+
         // Count actual units from every seller in this market, excluding expired auctions.
         std::unordered_map<uint32, uint64> listedItemCounts;
-        if (m_maxItemCount > 0)
+        if (restockDrops || m_maxItemCount > 0)
         {
             time_t const now = sWorld.GetGameTime();
             for (auto const& auctionEntry : auctionHouse->GetAuctions())
@@ -195,6 +274,22 @@ void AuctionHouseBot::Update()
             }
         }
 
+        if (restockDrops)
+            RestockDrops(*auctionHouse, houseEntry, listedItemCounts);
+        if (!randomSale)
+            return;
+
+        // Lazy-refresh dynamic level
+        if (m_useDynamicMaxLevel)
+        {
+            uint32 now = time(nullptr);
+            if (now - m_lastLevelUpdateTime >= m_levelRefreshInterval)
+            {
+                UpdateDynamicMaxLevel();
+                CalculateItemLevelCap();
+                m_lastLevelUpdateTime = now;
+            }
+        }
         // Sell items
         std::unordered_map<uint32, uint32> itemMap;
 
@@ -243,15 +338,13 @@ void AuctionHouseBot::Update()
         for (auto& itemEntry : itemMap)
         {
             ItemPrototype const* prototype = ObjectMgr::GetItemPrototype(itemEntry.first);
-            if (!prototype || prototype->GetMaxStackSize() == 0)
-                continue; // really shouldn't happen, but better safe than sorry
+            if (!prototype || !CanListItem(*prototype))
+                continue;
             auto iterator = m_itemData.find(prototype->ItemId);
             if (iterator != m_itemData.end() && iterator->second.Value == 0)
                 continue; // item is blacklisted
             if (iterator == m_itemData.end() || iterator->second.AddChance == 0)
             {
-                if (prototype->Bonding == BIND_WHEN_PICKED_UP || prototype->Bonding == BIND_QUEST_ITEM)
-                    continue; // no BoP and quest items
                 if (prototype->Flags & ITEM_FLAG_HAS_LOOT)
                     continue; // nor items containing loot
                 if (m_itemValue[prototype->Quality][prototype->Class] == 0)
@@ -271,17 +364,8 @@ void AuctionHouseBot::Update()
             uint32 itemValue = ValueWithVariance(iterator != m_itemData.end() ? iterator->second.Value : CalculateBuyoutPrice(prototype, true));
             if (itemValue == 0)
                 continue; // Do not create items that cannot be priced.
-            for (uint32 stackCounter = 0; stackCounter < itemCount; stackCounter += prototype->GetMaxStackSize())
-            {
-                uint32 count = std::min(itemCount - stackCounter, prototype->GetMaxStackSize());
-                uint32 buyoutPrice = uint32(std::min<uint64>(uint64(itemValue) * count, MAX_MONEY_AMOUNT));
-                Item* item = Item::CreateItem(itemEntry.first, count);
-                if (!item)
-                    continue;
-                uint32 bidPrice = uint32(uint64(buyoutPrice) * urand(m_auctionBidMin, m_auctionBidMax) / 100);
-                if (item)
-                    auctionHouse->AddAuction(houseEntry, item, urand(m_auctionTimeMin, m_auctionTimeMax) * HOUR, bidPrice, buyoutPrice);
-            }
+            uint32 listingBudget = std::numeric_limits<uint32>::max();
+            ListItems(*auctionHouse, houseEntry, *prototype, itemCount, itemValue, listingBudget);
         }
     } else if (m_houseAction >= MAX_AUCTION_HOUSE_TYPE && urand(0, 99) < m_chanceBuy)
     {
@@ -347,7 +431,7 @@ void AuctionHouseBot::Rebuild(bool all)
     {
         if (m_houseAction >= MAX_AUCTION_HOUSE_TYPE - 1)
             m_houseAction = -1; // this prevents AHBot from buying items when refilling
-        Update();
+        Update(false);
     }
 }
 
@@ -641,7 +725,7 @@ void AuctionHouseBot::AddLootToItemMap(LootStore* store, std::vector<int32>& loo
     }
 }
 
-uint32 AuctionHouseBot::CalculateBuyoutPrice(ItemPrototype const* prototype, bool allowFallback)
+uint32 AuctionHouseBot::CalculateBuyoutPrice(ItemPrototype const* prototype, bool allowFallback, bool stockRequired)
 {
     uint64 buyoutPrice = prototype->BuyPrice;
     // test whether we have a buy price or if buy price greatly exceed sell price (causes item to be valued too high, notably arrows/shells do this)
@@ -650,17 +734,20 @@ uint32 AuctionHouseBot::CalculateBuyoutPrice(ItemPrototype const* prototype, boo
         buyoutPrice = uint64(prototype->SellPrice) * (prototype->Quality <= ITEM_QUALITY_NORMAL ? 4 : 5);
 
     // Only sell unpriced items at the fallback value; do not use it as a buying budget.
-    bool const useFallback = allowFallback && m_sellUnpricedItems && buyoutPrice == 0 && m_fallbackItemValue > 0;
+    bool const useFallback = allowFallback && buyoutPrice == 0 &&
+        (stockRequired || (m_sellUnpricedItems && m_fallbackItemValue > 0));
     if (useFallback)
-        buyoutPrice = uint64(std::max({uint32(1), prototype->ItemLevel, prototype->RequiredLevel})) * m_fallbackItemValue;
+        buyoutPrice = uint64(std::max({uint32(1), prototype->ItemLevel, prototype->RequiredLevel})) * std::max(1u, m_fallbackItemValue);
 
     // Bound the base value before applying a potentially large configured percentage.
     buyoutPrice = std::min<uint64>(buyoutPrice, MAX_MONEY_AMOUNT);
     // multiply buyoutPrice with item quality price percentage
     // if item is sold by a vendor and vendor value is forced, then multiply by 100 (setting vendor price)
-    uint32 const valuePercentage = m_vendorValue && m_vendorItems.find(prototype->ItemId) != m_vendorItems.end() ? 100 : m_itemValue[prototype->Quality][prototype->Class];
+    uint32 valuePercentage = m_vendorValue && m_vendorItems.find(prototype->ItemId) != m_vendorItems.end() ? 100 : m_itemValue[prototype->Quality][prototype->Class];
+    if (stockRequired && valuePercentage == 0)
+        valuePercentage = 100; // Quality/class filters apply to random sales, not drop coverage.
     buyoutPrice = buyoutPrice * valuePercentage / 100;
-    if (useFallback && valuePercentage > 0)
+    if (stockRequired || (useFallback && valuePercentage > 0))
         buyoutPrice = std::max<uint64>(1, buyoutPrice);
     return uint32(std::min<uint64>(buyoutPrice, MAX_MONEY_AMOUNT));
 }

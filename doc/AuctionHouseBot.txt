@@ -1,7 +1,12 @@
 Auction Houses Bot populates the auction houses with items.
 It makes the game feel a bit more active in auction usage part
 specially for low-populated servers. Items and prices are chosen
-randomly based on the parameters you define. If an auction expires, auctions
+randomly based on the parameters you define. While selling is enabled, the bot
+also keeps tradeable loot available in each market. It fills gaps first, then
+targets one to five units based on the highest estimated drop chance, counting
+existing listings and respecting MaxPerItem. Explicit per-item blacklists still
+apply. Quality, level and random-sale filters apply to discretionary listings.
+If an auction expires, auctions
 are deleted quietly. AHBot will not buy it's own items, and will not receive
 mail from the AH or get returned mail.
 

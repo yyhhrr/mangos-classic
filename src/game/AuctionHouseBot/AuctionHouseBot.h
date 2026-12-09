@@ -50,7 +50,7 @@ class AuctionHouseBot
 
         void Initialize();
         void SetConfigFileName(const std::string& filename) { m_configFileName = filename; }
-        void Update();
+        void Update(bool restockDrops = true);
 
         // Following methods are mainly used by level3.cpp for ingame/console commands
         bool ReloadAllConfig();
@@ -68,7 +68,11 @@ class AuctionHouseBot
         void CalculateItemLevelCap();
         void ParseItemValueConfig(char const* fieldname, std::vector<uint32>& itemValues);
         void AddLootToItemMap(LootStore* store, std::vector<int32>& lootConfig, std::vector<uint32>& lootTemplates, std::unordered_map<uint32, uint32>& itemMap);
-        uint32 CalculateBuyoutPrice(ItemPrototype const* prototype, bool allowFallback = false);
+        void RefreshDropStock();
+        void RestockDrops(AuctionHouseObject& house, AuctionHouseEntry const* houseEntry, std::unordered_map<uint32, uint64>& listedItemCounts);
+        uint32 ListItems(AuctionHouseObject& house, AuctionHouseEntry const* houseEntry, ItemPrototype const& prototype,
+            uint32 count, uint32 unitPrice, uint32& listingBudget);
+        uint32 CalculateBuyoutPrice(ItemPrototype const* prototype, bool allowFallback = false, bool stockRequired = false);
         uint32 ValueWithVariance(uint32 itemValue);
 
         std::string m_configFileName;
@@ -123,6 +127,8 @@ class AuctionHouseBot
         std::unordered_set<uint32> m_vendorItems;
 
         std::unordered_map<uint32, AuctionHouseBotItemData> m_itemData;
+        std::map<uint32, uint32> m_dropStock;
+        uint32 m_lootLoadVersion = 0;
 };
 
 #define sAuctionHouseBot MaNGOS::Singleton<AuctionHouseBot>::Instance()
