@@ -36,6 +36,8 @@
 
 #include "Policies/Singleton.h"
 
+#include <limits>
+
 INSTANTIATE_SINGLETON_1(AuctionHouseMgr);
 
 AuctionHouseMgr::AuctionHouseMgr()
@@ -784,7 +786,11 @@ bool AuctionEntry::BuildAuctionInfo(WorldPacket& data) const
     data << uint32(startbid);                               // Auction->startbid (not sure if useful)
     data << uint32(bid ? GetAuctionOutBid() : 0);           // minimal outbid
     data << uint32(buyout);                                 // auction->buyout
-    data << uint32((expireTime - time(nullptr))*IN_MILLISECONDS); // time left
+    // The 1.12 client compares the remaining milliseconds as a signed 32-bit timer.
+    constexpr time_t maxClientAuctionSeconds = std::numeric_limits<int32>::max() / IN_MILLISECONDS;
+    time_t const now = time(nullptr);
+    time_t const secondsLeft = expireTime > now ? std::min(expireTime - now, maxClientAuctionSeconds) : 0;
+    data << uint32(secondsLeft * IN_MILLISECONDS);
     data << ObjectGuid(HIGHGUID_PLAYER, bidder);            // auction->bidder current
     data << uint32(bid);                                    // current bid
     return true;
