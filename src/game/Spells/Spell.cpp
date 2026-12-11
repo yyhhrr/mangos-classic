@@ -4319,29 +4319,48 @@ void Spell::SendChannelStart(uint32 duration)
     DiminishingGroup diminishGroup = DIMINISHING_NONE;
     DiminishingLevels diminishLevel = DIMINISHING_LEVEL_1;
 
+    // Tracking channels prefer an external target that was actually hit.
+    bool const trackTarget = m_spellInfo->HasAttribute(SPELL_ATTR_EX_TRACK_TARGET_IN_CHANNEL);
+
     // select dynobject created by first effect if any
     if (m_spellInfo->Effect[EFFECT_INDEX_0] == SPELL_EFFECT_PERSISTENT_AREA_AURA)
         target = m_caster->GetDynObject(m_spellInfo->Id, EFFECT_INDEX_0);
     // select first not resisted target from target list for _0_ effect
     else if (!m_UniqueTargetInfo.empty())
     {
+        TargetList::const_iterator selected = m_UniqueTargetInfo.end();
         for (TargetList::const_iterator itr = m_UniqueTargetInfo.begin(); itr != m_UniqueTargetInfo.end(); ++itr)
         {
-            if (((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE) || itr->targetGUID != m_caster->GetObjectGuid())
+            bool const isExternalTarget = itr->targetGUID != m_caster->GetObjectGuid();
+            if (trackTarget && isExternalTarget && itr->missCondition == SPELL_MISS_NONE && itr->effectHitMask)
             {
-                // when immune, duration is already 0, still need to fetch data for caster
-                if (itr->diminishGroup > DIMINISHING_NONE && (itr->diminishDuration != duration || diminishLevel == DIMINISHING_LEVEL_IMMUNE))
-                {
-                    diminishDuration = itr->diminishDuration;
-                    diminishGroup = itr->diminishGroup;
-                    diminishLevel = itr->diminishLevel;
-                }
-                target = ObjectAccessor::GetUnit(*m_caster, itr->targetGUID);
-                if (m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0] != 0 &&
-                    (m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_MOD_POSSESS || m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_BIND_SIGHT))
-                    m_maxRange = GetSpellRadius(sSpellRadiusStore.LookupEntry(m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0]));
+                selected = itr;
                 break;
             }
+
+            // Preserve the legacy first eligible target when there is no tracking hit.
+            if (selected == m_UniqueTargetInfo.end() &&
+                (isExternalTarget || ((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE)))
+            {
+                selected = itr;
+                if (!trackTarget)
+                    break;
+            }
+        }
+
+        if (selected != m_UniqueTargetInfo.end())
+        {
+            // when immune, duration is already 0, still need to fetch data for caster
+            if (selected->diminishGroup > DIMINISHING_NONE && (selected->diminishDuration != duration || diminishLevel == DIMINISHING_LEVEL_IMMUNE))
+            {
+                diminishDuration = selected->diminishDuration;
+                diminishGroup = selected->diminishGroup;
+                diminishLevel = selected->diminishLevel;
+            }
+            target = ObjectAccessor::GetUnit(*m_caster, selected->targetGUID);
+            if (m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0] != 0 &&
+                (m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_MOD_POSSESS || m_spellInfo->EffectApplyAuraName[EFFECT_INDEX_0] == SPELL_AURA_BIND_SIGHT))
+                m_maxRange = GetSpellRadius(sSpellRadiusStore.LookupEntry(m_spellInfo->EffectRadiusIndex[EFFECT_INDEX_0]));
         }
     }
     else if (!m_UniqueGOTargetInfo.empty())
@@ -4403,7 +4422,7 @@ void Spell::SendChannelStart(uint32 duration)
                 if (itr->targetGUID == target->GetObjectGuid()) // already set as first
                     continue;
 
-                if (((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE) || itr->targetGUID != m_caster->GetObjectGuid())
+                if (((itr->effectHitMask & (1 << EFFECT_INDEX_0)) && itr->reflectResult == SPELL_MISS_NONE && !trackTarget) || itr->targetGUID != m_caster->GetObjectGuid())
                 {
                     ++hit;
                     data << itr->targetGUID;
