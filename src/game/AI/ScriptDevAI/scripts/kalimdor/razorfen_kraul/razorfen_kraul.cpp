@@ -220,6 +220,7 @@ struct npc_snufflenose_gopherAI : public ScriptedPetAI
         m_searchTimer = 0;
         m_targetTubberGuid.Clear();
         m_searchOwnerGuid.Clear();
+        SetReactState(REACT_PASSIVE);
     }
 
     Unit* GetSearchOwner() const

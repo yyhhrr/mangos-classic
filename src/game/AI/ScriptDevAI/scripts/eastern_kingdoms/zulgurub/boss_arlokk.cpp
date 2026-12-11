@@ -44,7 +44,7 @@ enum
     SPELL_MARK_ARLOKK_THREAT    = 24211,
     SPELL_WHIRLWIND             = 24236,
     SPELL_PANTHER_TRANSFORM     = 24190,
-    SPELL_SUMMON_ZULIAN_PROWLERS = 24247,
+    SPELL_SUMMON_ZULIAN_PROWLER  = 24246,
     SPELL_VANISH_TELEPORT       = 24228,
     SPELL_VANISH                = 24223,
     SPELL_SUPER_INVIS           = 24235,
@@ -62,6 +62,7 @@ enum ArlokkActions
     ARLOKK_ACTION_MAX,
     ARLOKK_EMERGE,
     ARLOKK_MARK,
+    ARLOKK_SUMMON_PROWLERS,
 };
 
 enum class ArlokkPhase
@@ -79,16 +80,20 @@ struct boss_arlokkAI : public CombatAI
         AddTimerlessCombatAction(ARLOKK_GOUGE, true);
         AddCustomAction(ARLOKK_EMERGE, true, [&]() { EndVanish(); }, TIMER_COMBAT_COMBAT);
         AddCustomAction(ARLOKK_MARK, 5s, [&]() { CastMark(); }, TIMER_COMBAT_COMBAT);
+        AddCustomAction(ARLOKK_SUMMON_PROWLERS, true, [&]() { SummonProwlers(); }, TIMER_COMBAT_COMBAT);
     }
 
     instance_zulgurub* m_instance;
     ArlokkPhase m_phase = ArlokkPhase::Troll;
     ObjectGuid m_markedPlayer;
+    ObjectGuid m_leftTriggerGuid;
+    ObjectGuid m_rightTriggerGuid;
     uint32 m_gougeTimer = 14000;
 
     void Reset() override
     {
         CombatAI::Reset();
+        ClearProwlerTriggers();
         ClearMark();
         RestoreVisibility();
         m_phase = ArlokkPhase::Troll;
@@ -102,14 +107,40 @@ struct boss_arlokkAI : public CombatAI
     void Aggro(Unit* /*who*/) override
     {
         DoScriptText(SAY_AGGRO, m_creature);
-        if (m_instance)
-            for (bool left : { true, false })
-                if (Creature* trigger = m_instance->SelectRandomPantherTrigger(left))
-                    trigger->CastSpell(trigger, SPELL_SUMMON_ZULIAN_PROWLERS, TRIGGERED_NONE);
+        if (!m_instance)
+            return;
+
+        ClearProwlerTriggers();
+        if (Creature* trigger = m_instance->SelectRandomPantherTrigger(true))
+            m_leftTriggerGuid = trigger->GetObjectGuid();
+        if (Creature* trigger = m_instance->SelectRandomPantherTrigger(false))
+            m_rightTriggerGuid = trigger->GetObjectGuid();
+        ResetTimer(ARLOKK_SUMMON_PROWLERS, 5s);
+    }
+
+    void SummonProwlers()
+    {
+        if (!m_instance || m_instance->GetData(TYPE_ARLOKK) != IN_PROGRESS)
+            return;
+
+        for (ObjectGuid guid : {m_leftTriggerGuid, m_rightTriggerGuid})
+            if (Creature* trigger = m_creature->GetMap()->GetCreature(guid))
+                if (trigger->IsAlive())
+                    trigger->CastSpell(nullptr, SPELL_SUMMON_ZULIAN_PROWLER, TRIGGERED_NONE);
+
+        ResetTimer(ARLOKK_SUMMON_PROWLERS, 5s);
+    }
+
+    void ClearProwlerTriggers()
+    {
+        DisableTimer(ARLOKK_SUMMON_PROWLERS);
+        m_leftTriggerGuid.Clear();
+        m_rightTriggerGuid.Clear();
     }
 
     void JustReachedHome() override
     {
+        ClearProwlerTriggers();
         ClearMark();
         if (m_instance)
             m_instance->SetData(TYPE_ARLOKK, FAIL);
@@ -119,6 +150,7 @@ struct boss_arlokkAI : public CombatAI
     void JustDied(Unit* /*killer*/) override
     {
         DoScriptText(SAY_DEATH, m_creature);
+        ClearProwlerTriggers();
         ClearMark();
         RestoreVisibility();
         if (m_creature->GetVisibility() != VISIBILITY_ON)

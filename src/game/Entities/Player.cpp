@@ -13142,13 +13142,19 @@ void Player::FailQuest(Quest const* quest)
 {
     uint32 questId = quest->GetQuestId();
 
+    // only a quest in the quest log can fail: a quest not taken or already rewarded keeps its status,
+    // and the timer of a timed quest no longer in the quest log just stops
+    uint16 log_slot = FindQuestSlot(questId);
+    if (log_slot >= MAX_QUEST_LOG_SIZE)
+    {
+        RemoveTimedQuest(questId);
+        return;
+    }
+
     SetQuestStatus(questId, QUEST_STATUS_FAILED);
 
-    uint16 log_slot = FindQuestSlot(questId);
-
     // only the state changes in the quest log: the client does not read the time of a failed quest
-    if (log_slot < MAX_QUEST_LOG_SIZE)
-        SetQuestSlotState(log_slot, QUEST_STATE_FAIL);
+    SetQuestSlotState(log_slot, QUEST_STATE_FAIL);
 
     if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAG_TIMED))
     {
@@ -15506,6 +15512,10 @@ void Player::_LoadQuestStatus(std::unique_ptr<QueryResult> queryResult)
                 questStatusData.m_rewarded = (fields[2].GetUInt8() > 0);
                 questStatusData.m_explored = (fields[3].GetUInt8() > 0);
 
+                // once rewarded, a quest that is not repeatable stays complete, whatever status was saved for it
+                if (questStatusData.m_rewarded && !pQuest->IsRepeatable())
+                    questStatusData.m_status = QUEST_STATUS_COMPLETE;
+
                 time_t quest_time = time_t(fields[4].GetUInt64());
 
                 if (pQuest->HasSpecialFlag(QUEST_SPECIAL_FLAG_TIMED) && !GetQuestRewardStatus(quest_id) && questStatusData.m_status != QUEST_STATUS_NONE)
@@ -16468,6 +16478,8 @@ void Player::_SaveQuestStatus()
 
     static SqlStatementID updateQuestStatus ;
 
+    static SqlStatementID deleteQuestStatus ;
+
     // we don't need transactions here.
     for (auto& mQuestStatu : mQuestStatus)
     {
@@ -16499,8 +16511,14 @@ void Player::_SaveQuestStatus()
             case QUEST_CHANGED :
             {
                 Quest const* quest = sObjectMgr.GetQuestTemplate(mQuestStatu.first);
+                // an auto-complete quest is stored only while rewarded: its row is deleted, and inserted again if the quest is rewarded
                 if (quest->IsAutoComplete() && !questStatus.m_rewarded)
+                {
+                    SqlStatement stmt = CharacterDatabase.CreateStatement(deleteQuestStatus, "DELETE FROM character_queststatus WHERE guid = ? AND quest = ?");
+                    stmt.PExecute(GetGUIDLow(), mQuestStatu.first);
+                    questStatus.uState = QUEST_NEW;
                     continue;
+                }
 
                 SqlStatement stmt = CharacterDatabase.CreateStatement(updateQuestStatus, "UPDATE character_queststatus SET status = ?,rewarded = ?,explored = ?,timer = ?,"
                                     "mobcount1 = ?,mobcount2 = ?,mobcount3 = ?,mobcount4 = ?,itemcount1 = ?,itemcount2 = ?,itemcount3 = ?,itemcount4 = ?  WHERE guid = ? AND quest = ?");

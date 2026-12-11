@@ -688,7 +688,7 @@ void Spell::EffectDummy(SpellEffectIndex eff_idx)
                                 // Chose this route so that whole proc system doesnt have to run
                                 // IDs are in reverse order because its more likely someone will have max rank
                                 float chance = 0.f;
-                                uint32 entrapmentIDs[] = { 19388 , 19387, 19184 };
+                                uint32 entrapmentIDs[] = { 19390, 19389, 19388, 19387, 19184 };
                                 for (uint32 spellId : entrapmentIDs)
                                     if (SpellAuraHolder* holder = m_caster->GetSpellAuraHolder(spellId))
                                     {
@@ -4388,7 +4388,8 @@ void Spell::EffectActivateObject(SpellEffectIndex effIdx)
                         case 24790: npcEntry = 15305;                 break;
                     }
 
-                    gameObjTarget->SummonCreature(npcEntry, gameObjTarget->GetPositionX(), gameObjTarget->GetPositionY(), gameObjTarget->GetPositionZ(), gameObjTarget->GetAngle(m_caster), TEMPSPAWN_TIMED_OOC_OR_DEAD_DESPAWN, MINUTE * IN_MILLISECONDS);
+                    // The player using the stone is the summoner: the creature's scripts address them
+                    m_caster->SummonCreature(npcEntry, gameObjTarget->GetPositionX(), gameObjTarget->GetPositionY(), gameObjTarget->GetPositionZ(), gameObjTarget->GetAngle(m_caster), TEMPSPAWN_TIMED_OOC_OR_DEAD_DESPAWN, MINUTE * IN_MILLISECONDS);
                     gameObjTarget->SetLootState(GO_JUST_DEACTIVATED);
                     break;
                 }

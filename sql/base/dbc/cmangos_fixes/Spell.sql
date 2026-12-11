@@ -57,6 +57,8 @@ UPDATE spell_template SET EffectImplicitTargetA1=1 WHERE Id IN(11095,12872,12873
 UPDATE spell_template SET EffectImplicitTargetA1=1 WHERE Id IN(19228,19232,19233,19234,19235);
 -- Entrapment - talent aura which is meant to be cast on self
 UPDATE spell_template SET EffectImplicitTargetA1=1 WHERE Id IN(19184,19387,19388,19389,19390);
+-- Entrapment Rank 5 - triggered by traps only, as ranks 1-4 and its tooltip
+UPDATE spell_template SET ProcFlags=2097152 WHERE Id IN(19390);
 -- Improved Hamstring - talent aura which is meant to be cast on self
 UPDATE spell_template SET EffectImplicitTargetA1=1 WHERE Id IN(12289,12668,23695);
 -- Celestial Focus - talent aura which is meant to be cast on self
@@ -368,6 +370,7 @@ UPDATE spell_template SET EffectBonusCoefficient1=0.1 WHERE Id IN (11426,13031,1
 UPDATE spell_template SET EffectBonusCoefficient1=0.4485 WHERE Id IN (3698,3699,3700,11693,11694,11695); -- Health Funnel
 UPDATE spell_template SET EffectBonusCoefficient1=0.31395 WHERE Id IN (755); -- Health Funnel Rank 1 (level 12)
 UPDATE spell_template SET EffectBonusCoefficient1=0.33 WHERE Id IN (7001,27873,27874); -- Lightwell Renew
+UPDATE spell_template SET DmgClass=1 WHERE Id IN (24427); -- Diamond Flask: healing bonuses apply to its heal over time
 
 UPDATE spell_template SET EffectBonusCoefficientFromAP1=0.03 WHERE Id IN (703,8631,8632,8633,11289,11290); -- Garrote
 -- UPDATE spell_template SET EffectBonusCoefficientFromAP1=0.2 WHERE Id IN (1495,14269,14270,14271); -- Mongoose Bite
@@ -400,3 +403,5 @@ UPDATE spell_template SET AttributesEx=AttributesEx|0x00000800 WHERE Id IN(12579
 -- was 4 (poison) - and source has immunity to it - so it prevents itself with applying aura - had to remove it.
 UPDATE spell_template SET Dispel = 0 WHERE id = 14108;
 
+-- Berserking: the dummy effect sets the haste from the caster's health, the die only gives the tooltip range
+UPDATE spell_template SET EffectDieSides1=1 WHERE Id=26635;

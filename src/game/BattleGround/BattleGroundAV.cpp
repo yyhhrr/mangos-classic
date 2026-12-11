@@ -64,8 +64,6 @@ void BattleGroundAV::HandleKillUnit(Creature* creature, Player* killer)
             RewardReputationToTeam(BG_AV_FACTION_ID_FROSTWOLF, m_repBoss, HORDE);
             RewardHonorToTeam(GetBonusHonorFromKill(BG_AV_KILL_BOSS), HORDE);
 
-            DoSendYellToTeam(TEAM_INDEX_ALLIANCE, LANG_BG_AV_A_GENERAL_DEAD, 0);
-
             EndBattleGround(HORDE);
             break;
         }
@@ -76,8 +74,6 @@ void BattleGroundAV::HandleKillUnit(Creature* creature, Player* killer)
 
             RewardReputationToTeam(BG_AV_FACTION_ID_STORMPIKE, m_repBoss, ALLIANCE);
             RewardHonorToTeam(GetBonusHonorFromKill(BG_AV_KILL_BOSS), ALLIANCE);
-
-            DoSendYellToTeam(TEAM_INDEX_HORDE, LANG_BG_AV_H_GENERAL_DEAD, 0);
 
             EndBattleGround(ALLIANCE);
             break;
@@ -671,7 +667,7 @@ void BattleGroundAV::ProcessPlayerDestroyedPoint(AVNodeIds node)
 // Process mine owner change; mineId = 0 => Irondeep Mine; mineId = 1 => Coldtooth Mine;
 void BattleGroundAV::ChangeMineOwner(AVMineIds mineId, PvpTeamIndex newOwnerTeamIdx)
 {
-    // TODO changing the owner should result in setting respawntime to infinite for current creatures (they should fight the new ones), spawning new mine owners creatures and changing the chest - objects so that the current owning team can use them
+    // TODO changing the chest - objects so that the current owning team can use them
     if (m_mineOwner[mineId] == newOwnerTeamIdx)
         return;
 
@@ -682,8 +678,11 @@ void BattleGroundAV::ChangeMineOwner(AVMineIds mineId, PvpTeamIndex newOwnerTeam
     m_mineOwner[mineId] = newOwnerTeamIdx;
     GetBgMap()->GetVariableManager().SetVariable(avMineWorldStates[mineId][m_mineOwner[mineId]], WORLD_STATE_ADD);
 
-    SpawnEvent(static_cast<uint8>(BG_AV_MINE_EVENT) + static_cast<uint8>(mineId), newOwnerTeamIdx, true);
-    SpawnEvent(static_cast<uint8>(BG_AV_MINE_BOSSES) + static_cast<uint8>(mineId), newOwnerTeamIdx, true);
+    // the creatures of the previous owner stay and fight the new ones, but no longer respawn;
+    // a mine that goes back to neutral replaces them
+    bool despawnCreatures = newOwnerTeamIdx == TEAM_INDEX_NEUTRAL;
+    SpawnEvent(static_cast<uint8>(BG_AV_MINE_EVENT) + static_cast<uint8>(mineId), newOwnerTeamIdx, true, despawnCreatures);
+    SpawnEvent(static_cast<uint8>(BG_AV_MINE_BOSSES) + static_cast<uint8>(mineId), newOwnerTeamIdx, true, despawnCreatures);
 
     if (newOwnerTeamIdx == TEAM_INDEX_NEUTRAL)
         return;
@@ -739,7 +738,7 @@ void BattleGroundAV::PopulateNode(AVNodeIds node)
             // The active event records the actual old owner's tier, even if that team upgraded meanwhile.
             auto active = m_activeEvents.find(defenderEvent);
             if (active != m_activeEvents.end() && active->second != BG_EVENT_NONE)
-                SpawnEvent(defenderEvent, active->second, false);
+                SpawnEvent(defenderEvent, active->second, false, false);
         }
     }
     SpawnEvent(node, (static_cast<uint8>(teamIdx) * static_cast<uint8>(BG_AV_MAX_STATES)) + static_cast<uint8>(m_nodes[node].state), true);
@@ -806,6 +805,11 @@ void BattleGroundAV::ProcessPlayerDefendsPoint(Player* player, AVNodeIds node)
     uint32 soundId   = isTower ? BG_AV_SOUND_BOTH_TOWER_DEFEND : (teamIdx == TEAM_INDEX_ALLIANCE) ? BG_AV_SOUND_ALLIANCE_GOOD : BG_AV_SOUND_HORDE_GOOD;
 
     // process world state
+    if (!isTower)
+    {
+        // give the graveyard back to its owner
+        GetBgMap()->GetGraveyardManager().SetGraveYardLinkTeam(avNodeDefaults[node].graveyardId, BG_AV_ZONE_MAIN, GetTeamIdByTeamIndex(teamIdx));
+    }
 
     // send yell and sound
     DoSendYellToTeam(teamIdx, yellId, node);
@@ -1054,8 +1058,7 @@ void BattleGroundAV::Reset()
 // Handle battleground yells
 void BattleGroundAV::DoSendYellToTeam(PvpTeamIndex teamIdx, int32 textId, uint8 nodeId, bool useNode /*= true*/, int32 mineLangId /*= 0*/)
 {
-    // Get the specific herald for each team
-    Creature* pHerald = GetSingleCreatureFromStorage(teamIdx == TEAM_INDEX_ALLIANCE ? BG_AV_NPC_STORMPIKE_HERALD : BG_AV_NPC_FROSTWOLF_HERALD);
+    Creature* pHerald = GetSingleCreatureFromStorage(BG_AV_NPC_HERALD);
     if (!pHerald)
         return;
 
