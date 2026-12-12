@@ -90,7 +90,7 @@ struct go_helculars_graveAI : public GameObjectAI
         // The template starts path 0 once in the native Summon/MMGen initialization.
         // Do not also call MoveWaypoint here or change the existing combat AI.
         if (Creature* helcular = m_go->SummonCreature(NPC_HELCULARS_REMAINS,
-                -747.107f, -586.97f, 19.8435f, 3.17531f,
+                -739.2f, -623.2f, 18.6f, 2.3f,
                 TEMPSPAWN_TIMED_OOC_OR_DEAD_DESPAWN, HELCULAR_DESPAWN_DELAY))
         {
             m_helcularGuid = helcular->GetObjectGuid();
