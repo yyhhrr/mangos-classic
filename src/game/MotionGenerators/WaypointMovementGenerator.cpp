@@ -320,7 +320,7 @@ void WaypointMovementGenerator<Creature>::SendNextWayPointPath(Creature& creatur
 
     if (m_checkFollowerRegroup)
     {
-        if (creature.GetMap()->GetCreatureLinkingHolder()->HasRegroupingFollowers(creature))
+        if (creature.GetMap()->GetCreatureLinkingHolder()->HasRegroupingFollowers(creature, true))
         {
             Stop(250);
             return;
@@ -480,6 +480,22 @@ bool WaypointMovementGenerator<Creature>::Update(Creature& creature, const uint3
     if (!i_path || i_path->empty())
     {
         creature.clearUnitState(UNIT_STAT_ROAMING_MOVE);
+        return true;
+    }
+
+    // Check mid-spline as well. Leave waypoint delays and script pauses intact.
+    if (creature.IsLinkingEventTrigger() && !creature.IsInCombat() && !creature.movespline->Finalized() && !Stopped(creature) &&
+        creature.GetMap()->GetCreatureLinkingHolder()->HasRegroupingFollowers(creature, m_checkFollowerRegroup))
+    {
+        if (!creature.movespline->Finalized())
+        {
+            creature.InterruptMoving();
+            // A fight while waiting must return here, not to the previous waypoint.
+            m_resetPoint = creature.GetPosition(creature.GetTransport());
+        }
+        creature.clearUnitState(UNIT_STAT_ROAMING_MOVE);
+        m_checkFollowerRegroup = true;
+        Stop(250);
         return true;
     }
 

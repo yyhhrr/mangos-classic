@@ -165,7 +165,8 @@ class CreatureLinkingHolder
 
         // This function lets a slave refollow his master
         bool TryFollowMaster(Creature* pCreature);
-        bool HasRegroupingFollowers(Creature const& leader) const;
+        Creature* GetFollowMaster(Creature* follower, bool patrolOnly) const;
+        bool HasRegroupingFollowers(Creature& leader, bool regrouping) const;
 
     private:
         // Structure associated to a master

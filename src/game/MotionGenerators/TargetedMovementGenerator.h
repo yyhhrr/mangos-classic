@@ -241,6 +241,7 @@ class FollowMovementGenerator : public TargetedMovementGeneratorMedium<Unit, Fol
         bool m_main;
         bool m_possess;
         bool m_boost;
+        bool m_linkedPatrol = false;
 
         bool m_targetMoving;
         bool m_targetFaced;

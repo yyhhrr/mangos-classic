@@ -19,6 +19,7 @@
 #include "HomeMovementGenerator.h"
 #include "Maps/Map.h"
 #include "Entities/Creature.h"
+#include "Entities/CreatureLinkingMgr.h"
 #include "AI/BaseAI/CreatureAI.h"
 #include "Movement/MoveSplineInit.h"
 #include "Movement/MoveSpline.h"
@@ -46,6 +47,12 @@ void HomeMovementGenerator<Creature>::_setTargetLocation(Creature& owner)
     // at apply we can select more nice return points base at current movegen
     if (owner.GetMotionMaster()->empty() || !owner.GetMotionMaster()->top()->GetResetPosition(owner, pos.x, pos.y, pos.z, pos.o))
         owner.GetCombatStartPosition(pos);
+
+    // A repeated evade can run after the original combat position was cleared.
+    // Finish the reset here so TriggerHomeEvents resumes follow instead of riding back to the spawn.
+    if (pos.IsEmpty() && owner.IsLinkingEventTrigger() && !owner.hasUnitState(UNIT_STAT_NO_FOLLOW_MOVEMENT) &&
+        owner.GetMap()->GetCreatureLinkingHolder()->GetFollowMaster(&owner, true))
+        pos = owner.GetPosition(owner.GetTransport());
 
     if (pos.IsEmpty())
         owner.GetRespawnCoord(pos.x, pos.y, pos.z, &pos.o);

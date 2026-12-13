@@ -41,6 +41,7 @@
 #include "Entities/Creature.h"
 #include "AI/BaseAI/UnitAI.h"
 #include "Maps/InstanceData.h"
+#include "MotionGenerators/MovementGenerator.h"
 
 INSTANTIATE_SINGLETON_1(CreatureLinkingMgr);
 
@@ -750,33 +751,52 @@ bool CreatureLinkingHolder::CanSpawn(uint32 dbGuid, Map* _map, CreatureLinkingIn
     return true;                                            // local boss does not exist - spawn
 }
 
-bool CreatureLinkingHolder::HasRegroupingFollowers(Creature const& leader) const
+namespace
 {
-    auto hasRegroupingFollowers = [this, &leader](HolderMap const& holder, uint32 leaderId)
+    // Include waypoint patrols with mutual aggro even when their links have extra
+    // spawn/evade rules. Leave scripted companions and spawn group formations alone.
+    bool IsPatrolLink(Creature& leader, uint16 flags)
     {
-        constexpr uint16 regroupFlags = FLAG_FOLLOW | FLAG_REGROUP_BEFORE_PATROL;
-        constexpr float regroupTolerance = 2.0f;
+        constexpr uint16 mutualAggro = FLAG_AGGRO_ON_AGGRO | FLAG_TO_AGGRO_ON_AGGRO;
+        return (flags & FLAG_FOLLOW) && ((flags & FLAG_REGROUP_BEFORE_PATROL) || (flags & mutualAggro) == mutualAggro) &&
+            leader.GetDefaultMovementType() == WAYPOINT_MOTION_TYPE && !leader.GetFormationSlot() && !leader.IsControlledByPlayer();
+    }
+}
 
+bool CreatureLinkingHolder::HasRegroupingFollowers(Creature& leader, bool regrouping) const
+{
+    auto hasRegroupingFollowers = [this, &leader, regrouping](HolderMap const& holder, uint32 leaderId)
+    {
         auto const [begin, end] = holder.equal_range(leaderId);
         for (auto itr = begin; itr != end; ++itr)
         {
             auto const& link = itr->second;
-            if ((link.linkingFlag & regroupFlags) != regroupFlags)
+            if (!IsPatrolLink(leader, link.linkingFlag))
                 continue;
 
             for (auto const& [guid, objectGuid] : link.linkedGuids)
             {
-                Creature const* follower = guid ? leader.GetMap()->GetCreature(guid) : leader.GetMap()->GetCreature(objectGuid);
-                if (!follower || !follower->IsInWorld() || !follower->IsAlive() || follower->IsControlledByPlayer() ||
+                Creature* follower = guid ? leader.GetMap()->GetCreature(guid) : leader.GetMap()->GetCreature(objectGuid);
+                if (!follower || !follower->IsInWorld() || !follower->IsAlive() || follower->IsControlledByPlayer() || follower->GetFormationSlot() ||
                     !IsSlaveInRangeOfMaster(follower, &leader, link.searchRange))
                     continue;
 
                 if (follower->IsInCombat() || follower->GetCombatManager().IsEvadingHome())
                     return true;
 
-                // Allow a follower to rejoin at its normal distance from the leader.
-                float const formationDistance = std::sqrt(follower->GetRespawnPosition().GetDistance(leader.GetRespawnPosition()));
-                if (!leader.IsWithinDistInMap(follower, formationDistance + regroupTolerance))
+                // A scripted move or an unreachable destination must not stall the patrol.
+                MotionMaster* motion = follower->GetMotionMaster();
+                if (motion->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE ||
+                    motion->GetCurrent()->GetCurrentTarget() != &leader ||
+                    (!motion->GetCurrent()->IsReachable() && follower->IsStopped()))
+                    continue;
+
+                // Use the same spawn offset as SetFollowing. Wide formations need more room.
+                float const slot = std::sqrt(follower->GetRespawnPosition().GetDistance(leader.GetRespawnPosition()));
+                float const range = regrouping ? std::max(6.0f, slot + 2.0f) : std::max(12.0f, slot + 8.0f);
+                // Follow slots are projected on the ground. Height differences on slopes
+                // and across terrain layers cannot be closed by horizontal movement.
+                if (leader.GetDistance(follower, false, DIST_CALC_NONE) > range * range)
                     return true;
             }
         }
@@ -787,35 +807,42 @@ bool CreatureLinkingHolder::HasRegroupingFollowers(Creature const& leader) const
            hasRegroupingFollowers(m_holderMap, leader.GetEntry());
 }
 
-// This function lets a slave refollow his master
-bool CreatureLinkingHolder::TryFollowMaster(Creature* pCreature)
+Creature* CreatureLinkingHolder::GetFollowMaster(Creature* follower, bool patrolOnly) const
 {
-    CreatureLinkingInfo const*  pInfo = sCreatureLinkingMgr.GetLinkedTriggerInformation(pCreature);
-    if (!pInfo || !(pInfo->linkingFlag & FLAG_FOLLOW))
-        return false;
+    CreatureLinkingInfo const* info = sCreatureLinkingMgr.GetLinkedTriggerInformation(follower);
+    if (!info || !(info->linkingFlag & FLAG_FOLLOW))
+        return nullptr;
 
-    Creature* pMaster = nullptr;
-    if (pInfo->mapId != INVALID_MAP_ID)                     // entry case
+    auto eligible = [&](Creature* master)
     {
-        BossGuidMapBounds finds = m_masterGuid.equal_range(pInfo->masterId);
-        for (BossGuidMap::const_iterator itr = finds.first; itr != finds.second; ++itr)
-        {
-            pMaster = pCreature->GetMap()->GetCreature(itr->second);
-            if (pMaster && IsSlaveInRangeOfMaster(pCreature, pMaster, pInfo->searchRange))
-                break;
-        }
-    }
-    else                                                    // guid case
+        return master && master->IsAlive() &&
+            (!patrolOnly || (master->IsInWorld() && !follower->GetFormationSlot() &&
+            !follower->IsControlledByPlayer() && IsPatrolLink(*master, info->linkingFlag)));
+    };
+
+    if (info->mapId == INVALID_MAP_ID)
     {
-        pMaster = pCreature->GetMap()->GetCreature(pInfo->masterDBGuid);
+        Creature* master = follower->GetMap()->GetCreature(info->masterDBGuid);
+        return eligible(master) ? master : nullptr;
     }
 
-    if (pMaster && pMaster->IsAlive())
+    auto const bounds = m_masterGuid.equal_range(info->masterId);
+    for (auto itr = bounds.first; itr != bounds.second; ++itr)
     {
-        SetFollowing(pCreature, pMaster);
+        Creature* master = follower->GetMap()->GetCreature(itr->second);
+        if (eligible(master) && IsSlaveInRangeOfMaster(follower, master, info->searchRange))
+            return master;
+    }
+    return nullptr;
+}
+
+bool CreatureLinkingHolder::TryFollowMaster(Creature* follower)
+{
+    if (Creature* master = GetFollowMaster(follower, false))
+    {
+        SetFollowing(follower, master);
         return true;
     }
-
     return false;
 }
 

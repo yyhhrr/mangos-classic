@@ -20,6 +20,7 @@
 #include "PathFinder.h"
 #include "Entities/Unit.h"
 #include "Entities/Creature.h"
+#include "Entities/CreatureLinkingMgr.h"
 #include "Entities/Player.h"
 #include "World/World.h"
 #include "Movement/MoveSpline.h"
@@ -819,6 +820,8 @@ void FollowMovementGenerator::Initialize(Unit& owner)
         return;
     }
 
+    m_linkedPatrol = owner.IsCreature() && owner.IsLinkingEventTrigger() && GetMovementGeneratorType() == FOLLOW_MOTION_TYPE &&
+        owner.GetMap()->GetCreatureLinkingHolder()->GetFollowMaster(static_cast<Creature*>(&owner), true) == GetCurrentTarget();
     owner.addUnitState(UNIT_STAT_FOLLOW);                   // _MOVE set in _SetTargetLocation after required checks
 }
 
@@ -865,6 +868,9 @@ bool FollowMovementGenerator::Move(Unit& owner, float x, float y, float z)
 
     bool unstuck = false;
 
+    bool const patrol = (m_linkedPatrol && !owner.IsInCombat() && !owner.IsControlledByPlayer());
+    if (patrol)
+        i_path->setUseStrightPath(owner.GetDistance(x, y, z, DIST_CALC_NONE) > 50.0f * 50.0f);
     i_path->calculate(x, y, z);
 
     auto& path = i_path->getPath();
@@ -930,8 +936,21 @@ bool FollowMovementGenerator::Move(Unit& owner, float x, float y, float z)
 
     Movement::MoveSplineInit init(owner);
     init.MovebyPath(path);
-    init.SetWalk(EnableWalking());
-    init.SetVelocity(GetSpeed(owner));
+    if (patrol)
+    {
+        // Aim one second ahead. Small corrections on slopes should not toggle the run animation.
+        float const distance = std::sqrt(owner.GetDistance2d(x, y, DIST_CALC_NONE));
+        float const walk = owner.GetSpeed(MOVE_WALK);
+        init.SetWalk(EnableWalking() && distance < walk + 1.0f);
+        // A running patrol still needs enough headroom to close a gap after a turn.
+        float const catchUp = m_targetMoving ? 1.35f * i_target->GetSpeedInMotion() : 0.0f;
+        init.SetVelocity(std::clamp(distance, walk, std::max({walk, owner.GetSpeed(MOVE_RUN), catchUp})));
+    }
+    else
+    {
+        init.SetWalk(EnableWalking());
+        init.SetVelocity(GetSpeed(owner));
+    }
     if (!i_target->IsMoving())
         init.SetFacing(i_target->GetOrientation());
     init.Launch();
@@ -1077,6 +1096,34 @@ void FollowMovementGenerator::HandleTargetedMovement(Unit& owner, const uint32& 
 {
     static const MovementFlags detected = MovementFlags(MOVEFLAG_MASK_MOVING_FORWARD | MOVEFLAG_BACKWARD | MOVEFLAG_PITCH_UP | MOVEFLAG_PITCH_DOWN);
     static const MovementFlags ignored = MovementFlags(MOVEFLAG_JUMPING | MOVEFLAG_FALLINGFAR);
+
+    if (m_linkedPatrol && !owner.IsInCombat() && !owner.IsControlledByPlayer())
+    {
+        i_recheckDistance.Update(time_diff);
+        if (!i_recheckDistance.Passed())
+            return;
+        i_recheckDistance.Reset(400);
+
+        // Use the leader's heading instead of a spline vertex of variable distance.
+        // Keep the original angle and distance for each slot when the leader turns or stops.
+        Unit& leader = *GetCurrentTarget();
+        m_targetMoving = !leader.movespline->Finalized();
+        float const heading = leader.GetOrientation();
+        float const ahead = m_targetMoving ? leader.GetSpeedInMotion() : 0.0f;
+        float x, y, z;
+        leader.GetNearPointAt(leader.GetPositionX() + ahead * std::cos(heading),
+            leader.GetPositionY() + ahead * std::sin(heading), leader.GetPositionZ(),
+            &owner, x, y, z, owner.GetObjectBoundingRadius(), GetDynamicTargetDistance(owner, false), heading + GetAngle());
+
+        if (owner.GetDistance(x, y, z, DIST_CALC_NONE) > 0.5f * 0.5f)
+            i_targetReached = !Move(owner, x, y, z);
+        else if (!m_targetMoving && !owner.movespline->Finalized())
+        {
+            owner.InterruptMoving();
+            _setOrientation(owner);
+        }
+        return;
+    }
 
     const bool followerMoving = owner.m_movementInfo.HasMovementFlag(detected);
 
