@@ -33,6 +33,7 @@ EndContentData */
 
 
 #include "AI/ScriptDevAI/base/escort_ai.h"
+#include "MotionGenerators/WaypointManager.h"
 #include "Entities/TemporarySpawn.h"
 #include "Grids/CellImpl.h"
 #include "Grids/GridNotifiers.h"
@@ -57,14 +58,22 @@ enum
 
     FACTION_BOOTY_BAY       = 120,
     QUEST_SUNKEN_TREASURE   = 665,
-    ENTRY_VENGEFUL_SURGE    = 2776
+    ENTRY_VENGEFUL_SURGE    = 2776,
+    GO_CHARGING_STONE       = 2711,
+    POINT_ATTACK_PROFESSOR  = 1
 };
 
 struct npc_professor_phizzlethorpeAI : public npc_escortAI
 {
     explicit npc_professor_phizzlethorpeAI(Creature* creature) : npc_escortAI(creature) {}
 
+    static constexpr float EscortRange = 66.0f; // Same distance as npc_escortAI.
     GuidSet m_summons;
+    GuidSet m_escorts;
+    uint32 m_checkTimer = 0;
+    uint32 m_workRemaining = 0;
+    bool m_working = false;
+    ReactStates m_originalReact = REACT_AGGRESSIVE;
     bool m_ambushStarted = false;
     bool m_completed = false;
     bool m_aborted = false;
@@ -98,21 +107,101 @@ struct npc_professor_phizzlethorpeAI : public npc_escortAI
     {
         CleanupSummons();
         m_ambushStarted = m_completed = m_aborted = false;
+        m_checkTimer = 1000;
+        m_originalReact = GetReactState();
+        m_escorts.clear();
+        // Party confirmations arrive after QuestAccept, without another NPC hook.
+        // Remember only the original nearby party and check quest status on use.
+        if (Player* player = GetPlayerForEscort())
+        {
+            m_escorts.insert(player->GetObjectGuid());
+            if (Group* group = player->GetGroup())
+                for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                    if (Player* member = ref->getSource())
+                        if (m_creature->IsWithinDistInMap(member, EscortRange))
+                            m_escorts.insert(member->GetObjectGuid());
+        }
+    }
+
+    Player* FindEscort() const
+    {
+        for (ObjectGuid guid : m_escorts)
+            if (Player* player = m_creature->GetMap()->GetPlayer(guid))
+                if (player->GetQuestStatus(QUEST_SUNKEN_TREASURE) == QUEST_STATUS_INCOMPLETE &&
+                    !player->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST) && m_creature->IsWithinDistInMap(player, EscortRange))
+                    return player;
+        return nullptr;
+    }
+
+    void FinishEscorts(bool success)
+    {
+        GuidSet escorts;
+        escorts.swap(m_escorts);
+        for (ObjectGuid guid : escorts)
+            if (Player* player = m_creature->GetMap()->GetPlayer(guid))
+                if (player->GetQuestStatus(QUEST_SUNKEN_TREASURE) == QUEST_STATUS_INCOMPLETE)
+                {
+                    if (success && player->IsAtGroupRewardDistance(m_creature) && !player->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST))
+                        player->AreaExploredOrEventHappens(QUEST_SUNKEN_TREASURE);
+                    else
+                        player->FailQuest(QUEST_SUNKEN_TREASURE);
+                }
+    }
+
+    void SetWorking(bool working)
+    {
+        if (m_working == working)
+            return;
+        m_working = working;
+        if (working)
+            if (GameObject* stone = GetClosestGameObjectWithEntry(m_creature, GO_CHARGING_STONE, INTERACTION_DISTANCE))
+                m_creature->SetFacingToObject(stone);
+        m_creature->HandleEmote(working ? EMOTE_STATE_WORK : 0);
+    }
+
+    void StopWork()
+    {
+        SetWorking(false);
+        m_workRemaining = 0;
+        if (HasEscortState(STATE_ESCORT_PAUSED))
+            SetEscortPaused(false);
+        SetReactState(m_originalReact);
+    }
+
+    void BeginWork(uint32 point)
+    {
+        // Keep the existing 10/20/10 second waits as the single source of timing.
+        // UnpauseWaypoints clears the native wait once this work interval is done.
+        WaypointPath const* path = sWaypointMgr.GetPathFromOrigin(m_creature->GetEntry(), m_creature->GetGUIDLow(), 0, PATH_FROM_EXTERNAL);
+        if (!path)
+            return;
+        auto node = path->find(point);
+        if (node == path->end() || !node->second.delay)
+            return;
+        m_workRemaining = node->second.delay;
+        SetReactState(REACT_DEFENSIVE);
+        SetEscortPaused(true);
     }
 
     void JustRespawned() override
     {
+        if (HasEscortState(STATE_ESCORT_ESCORTING))
+            StopWork();
         npc_escortAI::JustRespawned();
         CleanupSummons();
+        m_escorts.clear();
         End();
         m_ambushStarted = m_completed = m_aborted = false;
     }
 
     void FailQuestForPlayerAndGroup() override
     {
+        if (m_completed || m_aborted)
+            return;
         m_aborted = true;
+        StopWork();
         CleanupSummons();
-        npc_escortAI::FailQuestForPlayerAndGroup();
+        FinishEscorts(false);
     }
 
     void JustDied(Unit* killer) override
@@ -136,6 +225,58 @@ struct npc_professor_phizzlethorpeAI : public npc_escortAI
         return true;
     }
 
+    void AbortEscort()
+    {
+        FailQuestForPlayerAndGroup();
+        End();
+        m_creature->SetDeathState(JUST_DIED);
+        m_creature->Respawn();
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (!m_questForEscort || m_aborted || m_completed)
+        {
+            npc_escortAI::UpdateAI(diff);
+            return;
+        }
+
+        // The default range check requires the starter to be online and skips
+        // paused waypoints. Check this escort's roster even during stone work.
+        if (m_checkTimer <= diff)
+        {
+            if (!FindEscort())
+            {
+                AbortEscort();
+                return;
+            }
+            m_checkTimer = 1000;
+        }
+        else
+            m_checkTimer -= diff;
+
+        npc_escortAI::UpdateEscortAI(diff);
+        if (!m_workRemaining)
+            return;
+
+        bool canWork = !m_creature->IsInCombat() && !m_creature->GetVictim() &&
+            m_creature->GetMotionMaster()->GetCurrentMovementGeneratorType() == WAYPOINT_MOTION_TYPE;
+        SetWorking(canWork);
+        if (!canWork)
+            return;
+
+        if (m_workRemaining > diff)
+            m_workRemaining -= diff;
+        else
+        {
+            m_workRemaining = 0;
+            SetEscortPaused(false);
+            // A zero delay on a stationary spline triggers the movement
+            // generator's one-second stall recovery instead of normal departure.
+            m_creature->GetMotionMaster()->PauseWaypoints(1);
+        }
+    }
+
     bool SummonSurge(float x, float y, float z, float orientation)
     {
         Creature* actor = m_creature->SummonCreature(ENTRY_VENGEFUL_SURGE, x, y, z, orientation,
@@ -144,34 +285,44 @@ struct npc_professor_phizzlethorpeAI : public npc_escortAI
             return true;
         if (OwnedSurge(actor) && actor->IsAlive())
             actor->ForcedDespawn();
-        FailQuestForPlayerAndGroup();
-        End();
-        m_creature->SetDeathState(JUST_DIED);
-        m_creature->Respawn();
+        AbortEscort();
         return false;
     }
 
     void WaypointReached(uint32 uiPointId) override
     {
-        Player* pPlayer = GetPlayerForEscort();
-
-        if (!pPlayer || !HasEscortState(STATE_ESCORT_ESCORTING) || m_aborted || m_completed)
+        if (!HasEscortState(STATE_ESCORT_ESCORTING) || m_aborted || m_completed || m_workRemaining)
             return;
+
+        Player* pPlayer = FindEscort();
+        if (!pPlayer)
+        {
+            AbortEscort();
+            return;
+        }
 
         switch (uiPointId)
         {
             case 5: DoScriptText(SAY_PROGRESS_2, m_creature, pPlayer); break;
             case 6: DoScriptText(SAY_PROGRESS_3, m_creature, pPlayer); break;
-            case 9: DoScriptText(EMOTE_PROGRESS_4, m_creature); break;
+            case 9:
+                BeginWork(uiPointId);
+                DoScriptText(EMOTE_PROGRESS_4, m_creature);
+                break;
             case 10:
                 if (m_ambushStarted)
                     break;
                 m_ambushStarted = true;
+                BeginWork(uiPointId);
                 if (SummonSurge(-2056.41f, -2144.01f, 20.59f, 5.70f))
                     SummonSurge(-2050.17f, -2140.02f, 19.54f, 5.17f);
                 break;
-            case 11: DoScriptText(SAY_PROGRESS_5, m_creature, pPlayer); break;
+            case 11:
+                BeginWork(uiPointId);
+                DoScriptText(SAY_PROGRESS_5, m_creature, pPlayer);
+                break;
             case 12:
+                StopWork();
                 DoScriptText(SAY_PROGRESS_6, m_creature, pPlayer);
                 SetRun();
                 break;
@@ -180,8 +331,8 @@ struct npc_professor_phizzlethorpeAI : public npc_escortAI
                 m_completed = true;
                 DoScriptText(EMOTE_PROGRESS_8, m_creature);
                 DoScriptText(SAY_PROGRESS_9, m_creature, pPlayer);
-                pPlayer->RewardPlayerAndGroupAtEventExplored(QUEST_SUNKEN_TREASURE, m_creature);
                 QuestEnd();
+                FinishEscorts(true);
                 CleanupSummons();
                 break;
         }
@@ -189,6 +340,7 @@ struct npc_professor_phizzlethorpeAI : public npc_escortAI
 
     void Aggro(Unit* /*pWho*/) override
     {
+        SetWorking(false);
         DoScriptText(SAY_AGGRO, m_creature);
     }
 
@@ -203,7 +355,21 @@ struct npc_professor_phizzlethorpeAI : public npc_escortAI
             return;
         }
         m_summons.insert(pSummoned->GetObjectGuid());
-        pSummoned->AI()->AttackStart(m_creature);
+        // Let players intercept the approach before the surge puts the
+        // professor in combat. A tagged surge keeps its existing victim.
+        pSummoned->AI()->SetReactState(REACT_DEFENSIVE);
+        pSummoned->GetMotionMaster()->MovePoint(POINT_ATTACK_PROFESSOR, m_creature->GetPositionX(),
+            m_creature->GetPositionY(), m_creature->GetPositionZ(), FORCED_MOVEMENT_RUN);
+    }
+
+    void SummonedMovementInform(Creature* actor, uint32 type, uint32 point) override
+    {
+        if (type != POINT_MOTION_TYPE || point != POINT_ATTACK_PROFESSOR || !OwnedSurge(actor) ||
+            !m_summons.count(actor->GetObjectGuid()) || !actor->IsAlive())
+            return;
+        actor->AI()->SetReactState(REACT_AGGRESSIVE);
+        if (!actor->GetVictim() && !actor->IsInCombat())
+            actor->AI()->AttackStart(m_creature);
     }
 
     void SummonedCreatureJustDied(Creature* actor) override { m_summons.erase(actor->GetObjectGuid()); }
