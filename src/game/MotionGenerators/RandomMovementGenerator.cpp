@@ -18,6 +18,8 @@
 
 #include "Entities/Creature.h"
 #include "Entities/Player.h"
+#include "Maps/Map.h"
+#include "Maps/GridMap.h"
 #include "Movement/MoveSplineInit.h"
 #include "Movement/MoveSpline.h"
 #include "MotionGenerators/RandomMovementGenerator.h"
@@ -116,17 +118,74 @@ bool AbstractRandomMovementGenerator::Update(Unit& owner, const uint32& diff)
     return true;
 }
 
+// Swimming shortcuts can bypass the navmesh, and even a successful raycast
+// on the seabed does not describe the volume above it. Check the actual
+// linear spline, starting at the position MoveSplineInit::Launch will use.
+static bool IsClearSwimFleePath(Map const& map, Vector3 from, PointsArray const& path, float height)
+{
+    if (path.size() < 2)
+        return false;
+
+    TerrainInfo const* terrain = map.GetTerrain();
+    // Water in a WMO cave may already be underneath the outdoor heightfield.
+    bool const belowTerrain = terrain->GetHeightStatic(from.x, from.y, from.z, false) > from.z + 2.0f;
+    for (size_t i = 1; i < path.size(); ++i)
+    {
+        Vector3 const& to = path[i];
+        Vector3 const delta = to - from;
+        float const length = delta.magnitude();
+        if (!std::isfinite(length))
+            return false;
+        if (length < 0.001f)
+            continue;
+
+        // VMAP and dynamic LOS do not include the map heightfield. Sample it
+        // at most half a yard apart, including the destination.
+        if (!belowTerrain)
+        {
+            uint32 const steps = uint32(std::ceil(length * 2.0f));
+            for (uint32 step = 1; step <= steps; ++step)
+            {
+                Vector3 const p = from + delta * (float(step) / steps);
+                if (terrain->GetHeightStatic(p.x, p.y, p.z, false) > p.z + 0.05f)
+                    return false;
+            }
+        }
+
+        // A clear head-height ray alone can pass over the edge of a reef.
+        for (float offset : {std::min(0.25f, height * 0.25f), height * 0.5f, height})
+            if (!map.IsInLineOfSight(from.x, from.y, from.z + offset, to.x, to.y, to.z + offset, false))
+                return false;
+        from = to;
+    }
+    return true;
+}
+
 int32 AbstractRandomMovementGenerator::_setLocation(Unit& owner)
 {
-    // Look for a random location within certain radius of initial position
-    float x = i_x, y = i_y, z = i_z;
-
     if (i_pathLength != 0.0f)
         m_pathFinder->setPathLengthLimit(i_pathLength);
 
-    m_pathFinder->ComputePathToRandomPoint(Vector3(x, y, z), i_radius);
-
-    if ((m_pathFinder->getPathType() & PATHFIND_NOPATH) != 0)
+    bool const swimFlee = i_stateActive == UNIT_STAT_FLEEING && owner.IsCreature() &&
+        !owner.GetTransport() && owner.CanSwim() && owner.IsUnderwater();
+    // Try another direction before yielding to the normal movement retry timer.
+    uint32 const attempts = swimFlee ? 4 : 1;
+    bool found = false;
+    for (uint32 attempt = 0; attempt < attempts; ++attempt)
+    {
+        m_pathFinder->ComputePathToRandomPoint(Vector3(i_x, i_y, i_z), i_radius);
+        if (m_pathFinder->getPathType() & PATHFIND_NOPATH)
+            continue;
+        if (swimFlee)
+        {
+            Vector3 const from(owner.GetPositionX(), owner.GetPositionY(), owner.GetPositionZ());
+            if (!IsClearSwimFleePath(*owner.GetMap(), from, m_pathFinder->getPath(), owner.GetCollisionHeight()))
+                continue;
+        }
+        found = true;
+        break;
+    }
+    if (!found)
         return 0;
 
     Movement::MoveSplineInit init(owner);
