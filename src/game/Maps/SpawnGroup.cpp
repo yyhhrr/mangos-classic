@@ -17,6 +17,7 @@
  */
 
 #include "Maps/SpawnGroup.h"
+#include <random>
 
 #include "Entities/Creature.h"
 #include "Entities/GameObject.h"
@@ -349,7 +350,7 @@ void SpawnGroup::Spawn(bool forced, bool ignoreRespawntime)
         eligibleGuids.resize(std::min(eligibleGuids.size(), m_entry.MaxCount - m_objects.size())); // now we have final count for processing
 
         // pick static and random entry first in dungeons so spawn group logic can decide after
-        if (KeepsChosenSpawns())
+        if (KeepsChosenSpawns() && (GetObjectTypeId() == TYPEID_UNIT || m_chosenEntries.size() != m_entry.MaxCount))
         {
             for (auto data : eligibleGuids)
             {
@@ -727,6 +728,49 @@ void CreatureGroup::ClearRespawnTimes()
 
 GameObjectGroup::GameObjectGroup(SpawnGroupEntry const& entry, Map& map) : SpawnGroup(entry, map, uint32(TYPEID_GAMEOBJECT))
 {
+    // Recreate the same layout after an empty dungeon unloads. Pick before the
+    // cooldown filter so a looted chest still occupies one of the group's slots.
+    if (!KeepsChosenSpawns() || !entry.Squads.empty() || entry.HasChancedSpawns ||
+        !entry.MaxCount || entry.MaxCount > entry.DbGuids.size())
+        return;
+
+    // Fixed objects and exact per-entry quotas can be assigned in a single draw.
+    // Leave mixed, weighted and per-GUID random groups to the normal picker.
+    std::vector<uint32> quota;
+    for (auto const& choice : entry.RandomEntries)
+    {
+        if (choice.Chance || !choice.MinCount || choice.MinCount != choice.MaxCount ||
+            choice.MinCount > entry.MaxCount - quota.size())
+            return;
+        quota.insert(quota.end(), choice.MinCount, choice.Entry);
+    }
+    if (!quota.empty() && quota.size() != entry.MaxCount)
+        return;
+
+    std::vector<SpawnGroupDbGuids const*> spots;
+    for (auto const& spot : entry.DbGuids)
+    {
+        if (spot.RandomEntry || (quota.empty() ? !spot.OwnEntry : spot.OwnEntry != 0))
+            return;
+        spots.push_back(&spot);
+    }
+
+    std::sort(quota.begin(), quota.end());
+    std::sort(spots.begin(), spots.end(), [](auto a, auto b) { return a->DbGuid < b->DbGuid; });
+    std::seed_seq seed{ uint32(map.GetId()), uint32(map.GetInstanceId()), entry.Id };
+    std::mt19937 rng(seed);
+    std::shuffle(spots.begin(), spots.end(), rng);
+
+    // Instance IDs may be renumbered at startup. Keep any saved cooldowns
+    // even when the new seed would put those GUIDs outside the selected set.
+    auto const now = time(nullptr);
+    auto cooling = [&](auto spot) { return map.GetPersistentState()->GetGORespawnTime(spot->DbGuid) > now; };
+    auto const end = spots.begin() + entry.MaxCount;
+    if (std::any_of(end, spots.end(), cooling))
+        std::stable_partition(spots.begin(), spots.end(), cooling);
+
+    for (size_t i = 0; i < entry.MaxCount; ++i)
+        m_chosenEntries.emplace(spots[i]->DbGuid, quota.empty() ? spots[i]->OwnEntry : quota[i]);
 }
 
 void GameObjectGroup::RemoveObject(WorldObject* wo)
