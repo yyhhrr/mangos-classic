@@ -845,8 +845,25 @@ void MapPersistentStateManager::CleanupInstances()
     sLog.outString();
 }
 
+uint32 MapPersistentStateManager::GetSpawnSeed(uint32 instanceId) const
+{
+    auto itr = m_spawnSeeds.find(instanceId);
+    return itr == m_spawnSeeds.end() ? instanceId : itr->second;
+}
+
 void MapPersistentStateManager::PackInstances()
 {
+    // Save the original layout key before any id can change. The foreign key
+    // follows the save through each renumbering and removes it on reset.
+    if (!CharacterDatabase.DirectExecute(
+            "INSERT INTO instance_spawn_seed (instance, seed) "
+            "SELECT i.id, i.id FROM instance i LEFT JOIN instance_spawn_seed s ON s.instance = i.id "
+            "WHERE s.instance IS NULL"))
+    {
+        sLog.outError("Cannot preserve dungeon spawn layouts. Check the characters migration sql/tools/characters_instance_spawn_seed.sql.");
+        exit(1);
+    }
+
     // this routine renumbers player instance associations in such a way so they start from FIRST_INSTANCE_ID and go up
     // TODO: this can be done a LOT more efficiently
 
@@ -901,6 +918,18 @@ void MapPersistentStateManager::PackInstances()
 
         ++InstanceNumber;
         bar.step();
+    }
+
+    // Read the actual ids after the synchronous updates, not the proposed ids.
+    m_spawnSeeds.clear();
+    if (auto seeds = CharacterDatabase.Query("SELECT instance, seed FROM instance_spawn_seed WHERE instance <> seed"))
+    {
+        do
+        {
+            Field* fields = seeds->Fetch();
+            m_spawnSeeds.emplace(fields[0].GetUInt32(), fields[1].GetUInt32());
+        }
+        while (seeds->NextRow());
     }
 
     // a renumbering that fails leaves its instance on its old id, which can be InstanceNumber or above

@@ -346,6 +346,7 @@ class MapPersistentStateManager : public MaNGOS::Singleton<MapPersistentStateMan
     public:                                                 // DungeonPersistentState specific
         void CleanupInstances();
         void PackInstances();
+        uint32 GetSpawnSeed(uint32 instanceId) const;
 
         // the instances deleted after PackInstances leave references to their ids (scheduled resets, corpses,
         // instances entered by accounts): new instance ids start after the ids it gave to the stored instances
@@ -381,6 +382,9 @@ class MapPersistentStateManager : public MaNGOS::Singleton<MapPersistentStateMan
 
         // first id after all the ids of the instance table once PackInstances is done
         uint32 m_firstNewInstanceId;
+
+        // Populated once at startup. New instances use their initial id until the next pack.
+        std::map<uint32, uint32> m_spawnSeeds;
 };
 
 template<typename Do>

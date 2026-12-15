@@ -1089,6 +1089,14 @@ LOCK TABLES `instance` WRITE;
 /*!40000 ALTER TABLE `instance` ENABLE KEYS */;
 UNLOCK TABLES;
 
+DROP TABLE IF EXISTS `instance_spawn_seed`;
+CREATE TABLE IF NOT EXISTS `instance_spawn_seed` (
+  `instance` int(11) unsigned NOT NULL,
+  `seed` int(11) unsigned NOT NULL,
+  PRIMARY KEY (`instance`),
+  FOREIGN KEY (`instance`) REFERENCES `instance` (`id`) ON UPDATE CASCADE ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
 --
 -- Table structure for table `instance_reset`
 --
