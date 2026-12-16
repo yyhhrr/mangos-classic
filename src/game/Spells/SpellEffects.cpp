@@ -4025,25 +4025,34 @@ void Spell::EffectScriptEffect(SpellEffectIndex eff_idx)
                     return;
                 }
                 case 27687:                                 // Summon Bone Minions
-                {
-                    if (!unitTarget)
-                        return;
-
-                    unitTarget->CastSpell(unitTarget, 27690, TRIGGERED_OLD_TRIGGERED);
-                    unitTarget->CastSpell(unitTarget, 27691, TRIGGERED_OLD_TRIGGERED);
-                    unitTarget->CastSpell(unitTarget, 27692, TRIGGERED_OLD_TRIGGERED);
-                    unitTarget->CastSpell(unitTarget, 27693, TRIGGERED_OLD_TRIGGERED);
-                    return;
-                }
                 case 27695:                                 // Summon Bone Mages
                 {
                     if (!unitTarget)
                         return;
 
-                    unitTarget->CastSpell(unitTarget, 27696, TRIGGERED_OLD_TRIGGERED);
-                    unitTarget->CastSpell(unitTarget, 27697, TRIGGERED_OLD_TRIGGERED);
-                    unitTarget->CastSpell(unitTarget, 27698, TRIGGERED_OLD_TRIGGERED);
-                    unitTarget->CastSpell(unitTarget, 27699, TRIGGERED_OLD_TRIGGERED);
+                    const bool mages = m_spellInfo->Id == 27695;
+                    const uint32 firstSpell = mages ? 27696 : 27690;
+                    const uint32 entry = mages ? 16120 : 16119;
+                    bool occupied[4] = {};
+                    if (unitTarget->GetTypeId() == TYPEID_UNIT && unitTarget->GetEntry() == 16118)
+                    {
+                        // Each child spell owns a slot. Count only this Kormok's living summons, even if pulled away.
+                        auto& objects = unitTarget->GetMap()->GetObjectsStore();
+                        for (auto it = objects.begin<Creature>(); it != objects.end<Creature>(); ++it)
+                        {
+                            Creature const* add = it->second;
+                            if (add->GetEntry() != entry || !add->IsAlive() || add->GetSpawnerGuid() != unitTarget->GetObjectGuid())
+                                continue;
+
+                            const uint32 spellId = add->GetCreatedBySpellId();
+                            if (spellId >= firstSpell && spellId < firstSpell + 4)
+                                occupied[spellId - firstSpell] = true;
+                        }
+                    }
+
+                    for (uint32 slot = 0; slot < 4; ++slot)
+                        if (!occupied[slot])
+                            unitTarget->CastSpell(unitTarget, firstSpell + slot, TRIGGERED_OLD_TRIGGERED);
                     return;
                 }
                 case 28352:                                 // Breath of Sargeras
