@@ -24,12 +24,15 @@
 #include "Entities/Player.h"
 #include "World/World.h"
 #include "Movement/MoveSpline.h"
+#include "Maps/GridMap.h"
 #include "Maps/MapManager.h"
 #include "Grids/GridNotifiers.h"
 #include "Grids/GridNotifiersImpl.h"
 #include "Entities/Transports.h"
 #include "Maps/SpawnGroup.h"
 #include "Grids/CellImpl.h"
+#include <algorithm>
+#include <cmath>
 
 #define IGNORE_M2 true // simple define for avoiding bugs due to different setting across movechase
 
@@ -475,6 +478,62 @@ void ChaseMovementGenerator::FanOut(Unit& owner)
     }
 }
 
+static bool IsSwimOnlyChase(Unit const& owner)
+{
+    return owner.IsCreature() && !owner.GetTransport() && owner.CanSwim() && !owner.CanWalk() && !owner.CanFly() &&
+        !(static_cast<Creature const&>(owner).GetCreatureInfo()->ExtraFlags & CREATURE_EXTRA_FLAG_WALK_IN_WATER);
+}
+
+// Water polygons can reach the beach or sit above the surface. Check the
+// actual spline, including shortcuts across shallow ground between deep points.
+static bool ClipSwimChasePath(TerrainInfo const& terrain, Vector3 from, PointsArray& path, float height)
+{
+    PointsArray safe;
+    safe.reserve(path.size());
+    safe.push_back(from);
+    for (size_t i = 1; i < path.size(); ++i)
+    {
+        Vector3 const delta = path[i] - from;
+        float const length = delta.magnitude();
+        if (!std::isfinite(length))
+        {
+            path.clear();
+            return true;
+        }
+        if (length < 0.001f)
+            continue;
+
+        // Sample at most half a yard apart, including the destination.
+        uint32 const steps = uint32(std::ceil(length * 2.0f));
+        Vector3 last = from;
+        float rise = 0.0f;
+        for (uint32 step = 1; step <= steps; ++step)
+        {
+            Vector3 point = from + delta * (float(step) / steps);
+            GridMapLiquidData liquid;
+            if (!terrain.IsSwimmable(point.x, point.y, point.z, height, &liquid))
+            {
+                if (last != safe.back())
+                    safe.push_back(last);
+                path.swap(safe);
+                return true;
+            }
+
+            point.z = std::clamp(point.z, liquid.depth_level, liquid.level - height);
+            // Retain turns in the vertical profile without sending every sample to the client.
+            if (step > 1 && std::abs(point.z - last.z - rise) > 0.001f && last != safe.back())
+                safe.push_back(last);
+            rise = point.z - last.z;
+            last = point;
+        }
+        if (last != safe.back())
+            safe.push_back(last);
+        from = last;
+    }
+    path.swap(safe);
+    return false;
+}
+
 bool ChaseMovementGenerator::DispatchSplineToPosition(Unit& owner, float x, float y, float z, bool walk, bool cutPath, bool target, bool checkReachable)
 {
     if (owner.IsDebuggingMovement())
@@ -548,13 +607,32 @@ bool ChaseMovementGenerator::DispatchSplineToPosition(Unit& owner, float x, floa
     if (cutPath)
         CutPath(owner, path);
 
+    bool clipped = false;
+    if (IsSwimOnlyChase(owner))
+    {
+        Vector3 from;
+        owner.GetPosition(from.x, from.y, from.z);
+        clipped = ClipSwimChasePath(*owner.GetTerrain(), from, path, owner.GetCollisionHeight());
+        if (path.size() < 2 || (clipped && (path.back() - from).magnitude() <= 0.3f))
+        {
+            // Don't keep relaunching tiny splines and resetting the normal evade timer.
+            if (cutPath)
+                m_reachable = !RequiresNewPosition(owner, owner.GetPosition());
+            return false;
+        }
+    }
+
     if (checkReachable)
     {
         auto& lastPoint = path[path.size() - 1];
         if (!IsReachablePositionToTarget(owner, lastPoint.x, lastPoint.y, lastPoint.z, *this->i_target.getTarget()))
         {
-            m_reachable = false;
-            return false;
+            // Allow one approach to the last swimmable point before evading.
+            if (!clipped || !owner.movespline->Finalized())
+            {
+                m_reachable = false;
+                return false;
+            }
         }
     }
 
