@@ -23,6 +23,8 @@
 #include "Movement/MoveSplineInit.h"
 #include "Movement/MoveSpline.h"
 #include "MotionGenerators/RandomMovementGenerator.h"
+#include <algorithm>
+#include <cmath>
 
 void AbstractRandomMovementGenerator::Initialize(Unit& owner)
 {
@@ -118,17 +120,42 @@ bool AbstractRandomMovementGenerator::Update(Unit& owner, const uint32& diff)
     return true;
 }
 
+// Leave some room for changes in the riverbed between samples.
+static constexpr float SWIM_WANDER_CLEARANCE = 0.05f;
+
+// Water polygons can represent the surface. Pick a point around the original
+// wander center instead, so successive moves never drift up to the mesh.
+static bool PickSwimWanderPoint(TerrainInfo const& terrain, Vector3& point, float radius, float verticalRange, float height)
+{
+    float const angle = rand_norm_f() * 2.0f * M_PI_F;
+    float const range = rand_norm_f() * radius;
+    point.x += range * std::cos(angle);
+    point.y += range * std::sin(angle);
+
+    GridMapLiquidData liquid;
+    if (!terrain.IsSwimmable(point.x, point.y, point.z, height + 2.0f * SWIM_WANDER_CLEARANCE, &liquid))
+        return false;
+
+    float const variation = verticalRange > 0.0f ? verticalRange : std::min(0.5f, radius * 0.1f);
+    float const ceiling = liquid.level - height;
+    if (ceiling - liquid.depth_level <= 0.5f)
+        point.z = (liquid.depth_level + ceiling) * 0.5f;
+    else
+        point.z = std::clamp(point.z + frand(-variation, variation), liquid.depth_level + 0.25f, ceiling - 0.25f);
+    return true;
+}
+
 // Swimming shortcuts can bypass the navmesh, and even a successful raycast
 // on the seabed does not describe the volume above it. Check the actual
 // linear spline, starting at the position MoveSplineInit::Launch will use.
-static bool IsClearSwimFleePath(Map const& map, Vector3 from, PointsArray const& path, float height)
+static bool IsClearSwimPath(Map const& map, Vector3 from, PointsArray const& path, float height, bool wandering)
 {
     if (path.size() < 2)
         return false;
 
     TerrainInfo const* terrain = map.GetTerrain();
     // Water in a WMO cave may already be underneath the outdoor heightfield.
-    bool const belowTerrain = terrain->GetHeightStatic(from.x, from.y, from.z, false) > from.z + 2.0f;
+    bool const belowTerrain = !wandering && terrain->GetHeightStatic(from.x, from.y, from.z, false) > from.z + 2.0f;
     for (size_t i = 1; i < path.size(); ++i)
     {
         Vector3 const& to = path[i];
@@ -144,10 +171,25 @@ static bool IsClearSwimFleePath(Map const& map, Vector3 from, PointsArray const&
         if (!belowTerrain)
         {
             uint32 const steps = uint32(std::ceil(length * 2.0f));
-            for (uint32 step = 1; step <= steps; ++step)
+            float previousExposure = 0.0f;
+            for (uint32 step = wandering ? 0 : 1; step <= steps; ++step)
             {
                 Vector3 const p = from + delta * (float(step) / steps);
-                if (terrain->GetHeightStatic(p.x, p.y, p.z, false) > p.z + 0.05f)
+                if (wandering)
+                {
+                    GridMapLiquidData liquid;
+                    if (!terrain->IsSwimmable(p.x, p.y, p.z, height, &liquid))
+                        return false;
+
+                    // A swimmer already at the surface must be able to dive back down.
+                    float const exposure = p.z + height + SWIM_WANDER_CLEARANCE - liquid.level;
+                    if (step && p.z < liquid.depth_level + SWIM_WANDER_CLEARANCE)
+                        return false;
+                    if (step && exposure > 0.0f && (exposure >= previousExposure || step == steps))
+                        return false;
+                    previousExposure = exposure;
+                }
+                else if (terrain->GetHeightStatic(p.x, p.y, p.z, false) > p.z + 0.05f)
                     return false;
             }
         }
@@ -168,20 +210,32 @@ int32 AbstractRandomMovementGenerator::_setLocation(Unit& owner)
 
     bool const swimFlee = i_stateActive == UNIT_STAT_FLEEING && owner.IsCreature() &&
         !owner.GetTransport() && owner.CanSwim() && owner.IsUnderwater();
+    bool const swimWander = i_stateActive == UNIT_STAT_ROAMING && owner.IsCreature() && !owner.IsInCombat() &&
+        !owner.GetTransport() && owner.CanSwim() && !owner.CanWalk() && !owner.CanFly() &&
+        !static_cast<Creature const&>(owner).GetCreatureInfo()->HasFlag(CREATURE_EXTRA_FLAG_WALK_IN_WATER);
     // Try another direction before yielding to the normal movement retry timer.
-    uint32 const attempts = swimFlee ? 4 : 1;
+    uint32 const attempts = (swimFlee || swimWander) ? 4 : 1;
     bool found = false;
+    Vector3 const from(owner.GetPositionX(), owner.GetPositionY(), owner.GetPositionZ());
+    auto& path = m_pathFinder->getPath();
     for (uint32 attempt = 0; attempt < attempts; ++attempt)
     {
-        m_pathFinder->ComputePathToRandomPoint(Vector3(i_x, i_y, i_z), i_radius);
-        if (m_pathFinder->getPathType() & PATHFIND_NOPATH)
-            continue;
-        if (swimFlee)
+        Vector3 point(i_x, i_y, i_z);
+        if (swimWander)
         {
-            Vector3 const from(owner.GetPositionX(), owner.GetPositionY(), owner.GetPositionZ());
-            if (!IsClearSwimFleePath(*owner.GetMap(), from, m_pathFinder->getPath(), owner.GetCollisionHeight()))
+            if (!PickSwimWanderPoint(*owner.GetTerrain(), point, i_radius, i_verticalZ, owner.GetCollisionHeight()) ||
+                (point - from).squaredMagnitude() < 0.01f)
+                continue;
+            path = {from, point};
+        }
+        else
+        {
+            m_pathFinder->ComputePathToRandomPoint(point, i_radius);
+            if (m_pathFinder->getPathType() & PATHFIND_NOPATH)
                 continue;
         }
+        if ((swimFlee || swimWander) && !IsClearSwimPath(*owner.GetMap(), from, path, owner.GetCollisionHeight(), swimWander))
+            continue;
         found = true;
         break;
     }
@@ -189,7 +243,7 @@ int32 AbstractRandomMovementGenerator::_setLocation(Unit& owner)
         return 0;
 
     Movement::MoveSplineInit init(owner);
-    init.MovebyPath(m_pathFinder->getPath());
+    init.MovebyPath(path);
 
     if (i_randomRunWander)
         init.SetWalk(urand(0, 99) >= 15);
