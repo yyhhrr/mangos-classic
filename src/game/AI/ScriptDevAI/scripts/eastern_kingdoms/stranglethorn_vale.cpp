@@ -139,12 +139,16 @@ struct mob_colonel_kurzenAI : public CombatAI
         AddCombatAction(KURZEN_ACTION_GAROTTE, true);
     }
 
-    uint32 m_castFailures = 0;
+    uint32 m_smokeFailures = 0;
+    uint32 m_garroteTimeout = 0;
 
     void ClearVanish()
     {
+        DisableCombatAction(KURZEN_ACTION_GAROTTE);
         m_creature->RemoveAurasDueToSpell(SPELL_STEALTH);
-        m_castFailures = 0;
+        m_smokeFailures = 0;
+        m_garroteTimeout = 0;
+        SetMeleeEnabled(true);
     }
 
     void Reset() override
@@ -163,7 +167,20 @@ struct mob_colonel_kurzenAI : public CombatAI
     {
         ClearVanish();
         ResetCombatAction(KURZEN_ACTION_VANISH, urand(6000, 12000));
-        DisableCombatAction(KURZEN_ACTION_GAROTTE);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        // End the chase even if crowd control or a missing victim blocks combat actions.
+        if (m_garroteTimeout)
+        {
+            if (m_garroteTimeout <= diff || !m_creature->HasAura(SPELL_STEALTH))
+                FinishVanish();
+            else
+                m_garroteTimeout -= diff;
+        }
+
+        CombatAI::UpdateAI(diff);
     }
 
     void ExecuteAction(uint32 action) override
@@ -174,13 +191,15 @@ struct mob_colonel_kurzenAI : public CombatAI
             {
                 if (DoCastSpellIfCan(nullptr, SPELL_SMOKE_BOMB) == CAST_OK)
                 {
-                    m_castFailures = 0;
-                    ResetCombatAction(KURZEN_ACTION_GAROTTE, urand(2000, 6000));
+                    // Keep chasing after the fear ends, but don't break stealth with a swing.
+                    SetMeleeEnabled(false);
+                    m_garroteTimeout = 10000;
+                    ResetCombatAction(KURZEN_ACTION_GAROTTE, 2000);
                     DisableCombatAction(action);
                 }
                 else
                 {
-                    if (++m_castFailures >= 3)
+                    if (++m_smokeFailures >= 3)
                         FinishVanish();
                     else
                         ResetCombatAction(action, 1000);
@@ -189,11 +208,14 @@ struct mob_colonel_kurzenAI : public CombatAI
             }
             case KURZEN_ACTION_GAROTTE:
             {
-                if (!m_creature->HasAura(SPELL_STEALTH) ||
-                    DoCastSpellIfCan(m_creature->GetVictim(), SPELL_GARROTE) == CAST_OK || ++m_castFailures >= 3)
+                Unit* victim = m_creature->GetVictim();
+                if (!victim || !m_creature->CanReachWithMeleeAttack(victim))
+                    break;
+
+                if (DoCastSpellIfCan(victim, SPELL_GARROTE) == CAST_OK)
                     FinishVanish();
                 else
-                    ResetCombatAction(action, 1000);
+                    ResetCombatAction(action, 500);
                 break;
             }
         }
