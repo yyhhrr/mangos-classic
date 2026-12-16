@@ -292,7 +292,7 @@ void instance_scholomance::RestoreEntrance()
 void instance_scholomance::RestoreGandling(bool announce)
 {
     if (GetData(TYPE_GANDLING) == DONE || m_gandlingAttempts >= 5) return;
-    if (Creature* boss = GetSingleCreatureFromStorage(NPC_DARKMASTER_GANDLING))
+    if (Creature* boss = GetSingleCreatureFromStorage(NPC_DARKMASTER_GANDLING, /*skipDebugLog=*/true))
         if (boss->IsAlive()) return;
     if (GetData(TYPE_GANDLING) == IN_PROGRESS) SetData(TYPE_GANDLING, FAIL);
     for (uint32 type : roomBosses) if (GetData(type) != DONE) return;
