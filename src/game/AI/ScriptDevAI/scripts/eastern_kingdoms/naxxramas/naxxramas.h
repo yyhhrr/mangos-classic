@@ -353,6 +353,7 @@ class instance_naxxramas : public ScriptedInstance, private DialogueHelper
         uint32 m_horsemenTauntTimer;
         uint32 m_despawnKTTriggerTimer;
         bool m_kelThuzadWindowsOpen = false;
+        bool m_restoreKelThuzadObjectsOnEnter = false;
 
         bool isFaerlinaIntroDone;
 

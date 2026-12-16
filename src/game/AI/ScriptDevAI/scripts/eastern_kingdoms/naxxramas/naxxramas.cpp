@@ -159,6 +159,12 @@ static void ClearKelThuzadAuras(Player& player)
 
 void instance_naxxramas::OnPlayerEnter(Player* player)
 {
+    if (m_restoreKelThuzadObjectsOnEnter)
+    {
+        m_restoreKelThuzadObjectsOnEnter = false;
+        UpdateKelThuzadObjects();
+    }
+
     // A persisted injection can outlive the attempt during a disconnect or restart.
     player->RemoveAurasDueToSpell(SPELL_MUTATING_INJECTION);
 
@@ -374,7 +380,10 @@ void instance_naxxramas::UpdateKelThuzadObjects()
             if (instance->GetPersistentState()->GetGORespawnTime(guid))
             {
                 instance->GetPersistentState()->SaveGORespawnTime(guid, 0);
-                if (sObjectMgr.IsGameObjectDbGuidDynGuided(guid))
+                // Naxxramas forces dynamic GUIDs even for the fixed rune. Reopen its queued
+                // spawn after a wipe, but leave an unvisited grid to load the rune normally.
+                bool const wasCreated = m_goEntryGuidStore.count(GO_KELTHUZAD_TRIGGER) != 0;
+                if ((wasCreated && instance->IsDynguidForced()) || sObjectMgr.IsGameObjectDbGuidDynGuided(guid))
                     instance->GetSpawnManager().RespawnGameObject(guid);
             }
             return true;
@@ -1048,7 +1057,8 @@ void instance_naxxramas::Load(const char* chrIn)
     UpdateHorsemenDoor();
     UpdateGluthDoors();
     UpdateSapphironDoor();
-    UpdateKelThuzadObjects();
+    // Map loads the save before its persistent state and spawn manager are ready.
+    m_restoreKelThuzadObjectsOnEnter = true;
     SetThaddiusCoilsOverloaded(GetData(TYPE_THADDIUS) == DONE);
     if (GameObject* exit = GetSingleGameObjectFromStorage(GO_CONS_PATH_EXIT_DOOR, true))
         SetEncounterDoorState(exit, m_auiEncounter[TYPE_PATCHWERK] == DONE);
