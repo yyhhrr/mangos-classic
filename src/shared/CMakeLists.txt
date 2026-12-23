@@ -218,7 +218,6 @@ add_library(${LIBRARY_NAME} STATIC
 
 target_include_directories(${LIBRARY_NAME}
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
-  PUBLIC ${Boost_INCLUDE_DIRS}
   PUBLIC ${OPENSSL_INCLUDE_DIR}
   PUBLIC ${CMAKE_BINARY_DIR}/src/shared # For the generated revision.h.
   PUBLIC "${CMAKE_SOURCE_DIR}/src/game"
@@ -231,13 +230,13 @@ if(UNIX)
     PUBLIC framework
     PUBLIC utf8cpp
     PUBLIC dl
-    PUBLIC ${Boost_LIBRARIES}
+    PUBLIC cmangos-boost
     PUBLIC ${OPENSSL_LIBRARIES}
   )
 else()
   target_link_libraries(${LIBRARY_NAME}
     PUBLIC framework
-    PUBLIC ${Boost_LIBRARIES}
+    PUBLIC cmangos-boost
     PUBLIC ${OPENSSL_LIBRARIES}
     PUBLIC utf8cpp
   )
@@ -249,15 +248,15 @@ if(POSTGRESQL AND POSTGRESQL_FOUND)
 elseif(SQLITE AND SQLite3_FOUND)
   target_include_directories(${LIBRARY_NAME} PUBLIC ${SQLite3_INCLUDE_DIRS})
   target_link_libraries(${LIBRARY_NAME} PUBLIC ${SQLite3_LIBRARIES})
-else()
-  target_include_directories(${LIBRARY_NAME} PUBLIC ${MYSQL_INCLUDE_DIR})
-  target_link_libraries(${LIBRARY_NAME} PUBLIC ${MYSQL_LIBRARY})
-  if (WIN32)
-    # Add provided dependency lib to dev folder
-    string(REGEX REPLACE "/" "\\\\" LibFolder ${DEV_PROVIDED_LIBS_FOLDER})
-    add_custom_command(TARGET ${LIBRARY_NAME} POST_BUILD
-      COMMAND xcopy /Y \"${LibFolder}\\*.dll\" \"${DEV_BIN_DIR}\\*.dll\")
-  endif()
+endif()
+
+if (WIN32)
+  # Copy the provided dlls to the dev folder, by a target of its own: as a build step of this library, everything that uses
+  # it would have to wait for it
+  add_custom_target(provided_libs ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${DEV_BIN_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BIN_LIBS} "${DEV_BIN_DIR}"
+    VERBATIM)
 endif()
 
 # Specific definition for an issue with boost/stacktrace when building on macOS
