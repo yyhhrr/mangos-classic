@@ -224,6 +224,7 @@ target_include_directories(${LIBRARY_NAME}
 )
 
 target_link_libraries(${LIBRARY_NAME} PUBLIC cmangos-compile-option-interface)
+target_link_libraries(${LIBRARY_NAME} PRIVATE cm::log PUBLIC cm::paths)
 
 if(UNIX)
   target_link_libraries(${LIBRARY_NAME}
@@ -245,9 +246,8 @@ endif()
 if(POSTGRESQL AND POSTGRESQL_FOUND)
   target_include_directories(${LIBRARY_NAME} PUBLIC ${PostgreSQL_INCLUDE_DIRS})
   target_link_libraries(${LIBRARY_NAME} PUBLIC ${PostgreSQL_LIBRARIES})
-elseif(SQLITE AND SQLite3_FOUND)
-  target_include_directories(${LIBRARY_NAME} PUBLIC ${SQLite3_INCLUDE_DIRS})
-  target_link_libraries(${LIBRARY_NAME} PUBLIC ${SQLite3_LIBRARIES})
+elseif(SQLITE)
+  target_link_libraries(${LIBRARY_NAME} PUBLIC cmangos-sqlite)
 endif()
 
 if (WIN32)

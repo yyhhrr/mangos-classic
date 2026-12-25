@@ -175,8 +175,12 @@ if(WIN32)
   )
 endif()
 
-# For Unix systems set the rpath so that libraries are found
-set(CMAKE_INSTALL_RPATH ../${LIBS_FOLDER_NAME})
+# For Unix systems set the rpath so that libraries are found, from the folder of the program and not the current one
+if(APPLE)
+  set(CMAKE_INSTALL_RPATH "@loader_path/../${LIBS_FOLDER_NAME}")
+else()
+  set(CMAKE_INSTALL_RPATH "$ORIGIN/../${LIBS_FOLDER_NAME}")
+endif()
 set(CMAKE_INSTALL_NAME_DIR ${LIBS_DIR})
 
 # Win32 delivered packages
@@ -194,8 +198,6 @@ endif()
 if(UNIX AND (BUILD_GAME_SERVER OR BUILD_LOGIN_SERVER OR BUILD_EXTRACTORS))
   if(POSTGRESQL)
     find_package(PostgreSQL REQUIRED)
-  elseif(SQLITE)
-    find_package(SQLite3 REQUIRED)
   endif()
 
   find_package(OpenSSL REQUIRED)
@@ -206,15 +208,6 @@ if(UNIX AND (BUILD_GAME_SERVER OR BUILD_LOGIN_SERVER OR BUILD_EXTRACTORS))
   endif()
   if(OPENSSL_VERSION VERSION_GREATER 3.0 AND OPENSSL_VERSION VERSION_LESS 3.0.14)
     message(WARNING "OpenSSL: Your OpenSSL version is critically vulnerable or no longer being maintained, consider upgrading")
-  endif()
-endif()
-
-if(BUILD_EXTRACTORS)
-  find_package(BZip2 QUIET)
-  if(NOT (BZip2_FOUND OR BZIP2_FOUND))
-    # use provided source code
-    set(BZIP2_LIBRARIES "bzip2")
-    message(STATUS "Could not find BZIP2 on your system. The provided sources will be used.")
   endif()
 endif()
 

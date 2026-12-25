@@ -22,7 +22,12 @@
 #include "Common.h"
 #include "Policies/Singleton.h"
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 class Config;
 class ByteBuffer;
@@ -35,7 +40,7 @@ enum LogLevel
     LOG_LVL_DEBUG   = 3
 };
 
-// bitmask (not forgot update logFilterData content)
+// bitmask, each with a line in logFilterData below
 enum LogFilters
 {
     LOG_FILTER_TRANSPORT_MOVES    = 0x000001,               //  0 any related to transport moves
@@ -62,84 +67,69 @@ enum LogFilters
     LOG_FILTER_CONDITIONS         = 0x200000,               // 21 Conditions
 };
 
-#define LOG_FILTER_COUNT            22
-
 struct LogFilterData
 {
+    LogFilters filter;
     char const* name;
     char const* configName;
     bool defaultState;
 };
 
-extern LogFilterData logFilterData[LOG_FILTER_COUNT];
-
-enum Color
+// The filters of this core
+inline constexpr LogFilterData logFilterData[] =
 {
-    BLACK,
-    RED,
-    GREEN,
-    BROWN,
-    BLUE,
-    MAGENTA,
-    CYAN,
-    GREY,
-    YELLOW,
-    LRED,
-    LGREEN,
-    LBLUE,
-    LMAGENTA,
-    LCYAN,
-    WHITE
+    { LOG_FILTER_TRANSPORT_MOVES,    "transport_moves",    "LogFilter_TransportMoves",    true  },
+    { LOG_FILTER_CREATURE_MOVES,     "creature_moves",     "LogFilter_CreatureMoves",     true  },
+    { LOG_FILTER_VISIBILITY_CHANGES, "visibility_changes", "LogFilter_VisibilityChanges", true  },
+    { LOG_FILTER_WEATHER,            "weather",            "LogFilter_Weather",           true  },
+    { LOG_FILTER_PLAYER_STATS,       "player_stats",       "LogFilter_PlayerStats",       false },
+    { LOG_FILTER_SQL_TEXT,           "sql_text",           "LogFilter_SQLText",           true  },
+    { LOG_FILTER_PLAYER_MOVES,       "player_moves",       "LogFilter_PlayerMoves",       true  },
+    { LOG_FILTER_PERIODIC_AFFECTS,   "periodic_effects",   "LogFilter_PeriodicAffects",   false },
+    { LOG_FILTER_AI_AND_MOVEGENSS,   "ai_and_movegens",    "LogFilter_AIAndMovegens",     false },
+    { LOG_FILTER_DAMAGE,             "damage",             "LogFilter_Damage",            false },
+    { LOG_FILTER_COMBAT,             "combat",             "LogFilter_Combat",            false },
+    { LOG_FILTER_SPELL_CAST,         "spell_cast",         "LogFilter_SpellCast",         false },
+    { LOG_FILTER_DB_STRICTED_CHECK,  "db_stricted_check",  "LogFilter_DbStrictedCheck",   true  },
+    { LOG_FILTER_PATHFINDING,        "pathfinding",        "LogFilter_Pathfinding",       true  },
+    { LOG_FILTER_MAP_LOADING,        "map_loading",        "LogFilter_MapLoading",        true  },
+    { LOG_FILTER_EVENT_AI_DEV,       "event_ai_dev",       "LogFilter_EventAiDev",        true  },
+    { LOG_FILTER_DB_SCRIPT,          "db_scripts_dev",     "LogFilter_DbScriptDev",       true  },
+    { LOG_FILTER_CONDITIONS,         "conditions",         "LogFilter_Conditions",        true  },
 };
 
-const int Color_count = int(WHITE) + 1;
+constexpr bool HasLogFilterData(LogFilters filter)
+{
+    for (LogFilterData const& data : logFilterData)
+        if (data.filter == filter)
+            return true;
+    return false;
+}
+
+constexpr bool AreLogFiltersDistinct()
+{
+    uint32 seen = 0;
+    for (LogFilterData const& data : logFilterData)
+    {
+        if (!data.filter || (data.filter & (data.filter - 1)) || (seen & data.filter))
+            return false;
+        seen |= data.filter;
+    }
+    return true;
+}
+
+static_assert(AreLogFiltersDistinct(), "logFilterData: each filter has one bit, and one line");
+
+#define CHECK_LOG_FILTER(F) static_assert(HasLogFilterData(F), "this log filter has no line in logFilterData")
 
 class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::mutex> >
 {
         friend class MaNGOS::OperatorNew<Log>;
         Log();
 
-        ~Log()
-        {
-            if (logfile != nullptr)
-                fclose(logfile);
-            logfile = nullptr;
-
-            if (gmLogfile != nullptr)
-                fclose(gmLogfile);
-            gmLogfile = nullptr;
-
-            if (charLogfile != nullptr)
-                fclose(charLogfile);
-            charLogfile = nullptr;
-
-            if (dberLogfile != nullptr)
-                fclose(dberLogfile);
-            dberLogfile = nullptr;
-
-            if (eventAiErLogfile != nullptr)
-                fclose(eventAiErLogfile);
-            eventAiErLogfile = nullptr;
-
-            if (scriptErrLogFile != nullptr)
-                fclose(scriptErrLogFile);
-            scriptErrLogFile = nullptr;
-
-            if (raLogfile != nullptr)
-                fclose(raLogfile);
-            raLogfile = nullptr;
-
-            if (worldLogfile != nullptr)
-                fclose(worldLogfile);
-            worldLogfile = nullptr;
-
-            if (customLogFile != nullptr)
-                fclose(customLogFile);
-            customLogFile = nullptr;
-        }
+        ~Log();
     public:
         void Initialize();
-        void InitColors(const std::string& str);
 
         void outCommand(uint32 account, const char* str, ...) ATTR_PRINTF(3, 4);
         void outString();                                   // any log level
@@ -153,6 +143,9 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
         void outDetail(const char* str, ...)      ATTR_PRINTF(2, 3);
         // log level >= 3
         void outDebug(const char* str, ...)       ATTR_PRINTF(2, 3);
+
+        // log level >= level, unless the filter hides it; and in the file of the filter, if it has one (LogFilterFiles)
+        void outFiltered(LogLevel level, LogFilters filter, const char* str, ...) ATTR_PRINTF(4, 5);
 
         void outErrorDb();                                  // any log level
         // any log level
@@ -175,15 +168,15 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
         void outCustomLog(const char* str, ...)       ATTR_PRINTF(2, 3);
         uint32 GetLogLevel() const { return m_logLevel; }
         void SetLogLevel(char* level);
-        void SetLogFileLevel(char* level);
-        void SetColor(bool stdout_stream, Color color);
-        void ResetColor(bool stdout_stream);
-        void outTime() const;
-        static void outTimestamp(FILE* file);
         static std::string GetTimestampStr();
         bool HasLogFilter(uint32 filter) const { return (m_logFilter & filter) != 0; }
         void SetLogFilter(LogFilters filter, bool on) { if (on) m_logFilter |= filter; else m_logFilter &= ~filter; }
-        bool HasLogLevelOrHigher(LogLevel loglvl) const { return m_logLevel >= loglvl || (m_logFileLevel >= loglvl && logfile); }
+        bool HasLogLevelOrHigher(LogLevel loglvl) const { return m_logLevel >= loglvl || (m_logFileLevel >= loglvl && m_hasLogFile); }
+        // Whether outFiltered would write it somewhere
+        bool IsLogged(LogLevel level, LogFilters filter) const
+        {
+            return (HasLogLevelOrHigher(level) && !HasLogFilter(filter)) || (m_filterFiles & filter) != 0;
+        }
         bool IsOutCharDump() const { return m_charLog_Dump; }
         bool IsIncludeTime() const { return m_includeTime; }
         std::string GetTraceLog();
@@ -195,30 +188,34 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
 
         void traceLog();
 
+        // Waits until what was logged is on the screen: before writing there directly (progress bar, console)
+        void Flush();
+
+        // A line to type commands, always under the log. False when there is no terminal for it: nothing changes then
+        bool OpenConsole(std::function<void(std::string const&)> command, std::function<std::vector<std::string>(std::string const&)> complete);
+        // False: it was not open
+        bool CloseConsole();
+        // Only on the screen, as it is
+        void outConsole(std::string const& text);
+
     private:
-        FILE* openLogFile(char const* configFileName, char const* configTimeStampFlag, char const* mode);
+        struct Outputs;                                     // the screen and the files, see Log.cpp
+
+        void openLogFile(char const* configFileName, char const* configTimeStampFlag, char const* channel);
+        void openFilterFiles();
         FILE* openGmlogPerAccount(uint32 account);
 
-        FILE* raLogfile;
-        FILE* logfile;
-        FILE* gmLogfile;
-        FILE* charLogfile;
-        FILE* dberLogfile;
-        FILE* eventAiErLogfile;
-        FILE* scriptErrLogFile;
-        FILE* worldLogfile;
-        FILE* customLogFile;
-
-        std::mutex m_worldLogMtx;
+        std::unique_ptr<Outputs> m_outputs;
         std::mutex m_traceLogMtx;
 
         // log/console control
-        LogLevel m_logLevel;
-        LogLevel m_logFileLevel;
-        bool m_colored;
+        std::atomic<LogLevel> m_logLevel;
+        std::atomic<LogLevel> m_logFileLevel;
+        bool m_hasLogFile;
+        bool m_hasConsole;
         bool m_includeTime;
-        Color m_colors[4];
         uint32 m_logFilter;
+        uint32 m_filterFiles;                               // those that have a file of their own
 
         // cache values for after initilization use (like gm log per account case)
         std::string m_logsDir;
@@ -230,8 +227,6 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
         // gm log control
         bool m_gmlog_per_account;
         std::string m_gmlog_filename_format;
-
-        char const* m_scriptLibName;
 };
 
 #define sLog MaNGOS::Singleton<Log>::Instance()
@@ -244,8 +239,9 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
 
 #define BASIC_FILTER_LOG(F,...)                         \
     do {                                                \
-        if (sLog.HasLogLevelOrHigher(LOG_LVL_BASIC) && !sLog.HasLogFilter(F)) \
-            sLog.outBasic(__VA_ARGS__);                 \
+        CHECK_LOG_FILTER(F);                            \
+        if (sLog.IsLogged(LOG_LVL_BASIC, F))            \
+            sLog.outFiltered(LOG_LVL_BASIC, F, __VA_ARGS__); \
     } while(0)
 
 #define DETAIL_LOG(...)                                 \
@@ -256,8 +252,9 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
 
 #define DETAIL_FILTER_LOG(F,...)                        \
     do {                                                \
-        if (sLog.HasLogLevelOrHigher(LOG_LVL_DETAIL) && !sLog.HasLogFilter(F)) \
-            sLog.outDetail(__VA_ARGS__);                \
+        CHECK_LOG_FILTER(F);                            \
+        if (sLog.IsLogged(LOG_LVL_DETAIL, F))           \
+            sLog.outFiltered(LOG_LVL_DETAIL, F, __VA_ARGS__); \
     } while(0)
 
 #define DEBUG_LOG(...)                                  \
@@ -268,12 +265,14 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
 
 #define DEBUG_FILTER_LOG(F,...)                         \
     do {                                                \
-        if (sLog.HasLogLevelOrHigher(LOG_LVL_DEBUG) && !sLog.HasLogFilter(F)) \
-            sLog.outDebug(__VA_ARGS__);                 \
+        CHECK_LOG_FILTER(F);                            \
+        if (sLog.IsLogged(LOG_LVL_DEBUG, F))            \
+            sLog.outFiltered(LOG_LVL_DEBUG, F, __VA_ARGS__); \
     } while(0)
 
 #define ERROR_DB_FILTER_LOG(F,...)                      \
     do {                                                \
+        CHECK_LOG_FILTER(F);                            \
         if (!sLog.HasLogFilter(F))                      \
             sLog.outErrorDb(__VA_ARGS__);               \
     } while(0)
