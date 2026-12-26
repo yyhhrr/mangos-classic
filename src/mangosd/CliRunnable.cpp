@@ -35,6 +35,7 @@
 #include "Chat/Chat.h"
 #include "Util/ProgressBar.h"
 
+#include <cstring>
 #include <memory>
 
 #ifndef _WIN32
@@ -133,6 +134,50 @@ bool CliRunnable::OpenConsole()
     return true;
 }
 
+#ifdef _WIN32
+// A pipe cannot be woken with WriteConsoleInput. Read only bytes already available,
+// including when the writer has sent part of a line and keeps the pipe open.
+static bool ReadPipeLine(HANDLE input, char* buffer, DWORD capacity)
+{
+    DWORD used = 0;
+    while (!World::IsStopped())
+    {
+        DWORD ready = 0;
+        if (!PeekNamedPipe(input, buffer + used, capacity - used - 1, &ready, nullptr, nullptr))
+            break;
+        if (!ready)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        // Leave any following commands in the pipe for the next call.
+        if (char const* end = static_cast<char const*>(std::memchr(buffer + used, '\n', ready)))
+            ready = static_cast<DWORD>(end - (buffer + used) + 1);
+
+        DWORD count = 0;
+        if (!ReadFile(input, buffer + used, ready, &count, nullptr))
+            break;
+        used += count;
+        if (used == capacity - 1 || (used && buffer[used - 1] == '\n'))
+        {
+            buffer[used] = '\0';
+            return true;
+        }
+    }
+
+    if (!World::IsStopped())
+    {
+        DWORD const error = GetLastError();
+        if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_HANDLE_EOF)
+            World::StopNow(SHUTDOWN_EXIT_CODE);             // keep the existing pipe EOF behavior
+        else
+            sLog.outError("Cannot read console pipe (Windows error %lu).", error);
+    }
+    return false;
+}
+#endif
+
 /// %Thread start
 void CliRunnable::run()
 {
@@ -159,6 +204,10 @@ void CliRunnable::run()
     WorldDatabase.ThreadStart();                            // let thread do safe mySQL requests
 
     char commandbuf[256];
+#ifdef _WIN32
+    HANDLE const input = GetStdHandle(STD_INPUT_HANDLE);
+    bool const isPipe = GetFileType(input) == FILE_TYPE_PIPE;
+#endif
 
     // print this here the first time
     // later it will be printed after command queue updates
@@ -186,7 +235,16 @@ void CliRunnable::run()
                 break;
         }
 #endif
-        char* command_str = fgets(commandbuf, sizeof(commandbuf), stdin);
+        char* command_str = commandbuf;
+#ifdef _WIN32
+        if (isPipe)
+        {
+            if (!ReadPipeLine(input, commandbuf, sizeof(commandbuf)))
+                break;
+        }
+        else
+#endif
+            command_str = fgets(commandbuf, sizeof(commandbuf), stdin);
         if (command_str != nullptr)
         {
             for (int x = 0; command_str[x]; ++x)
