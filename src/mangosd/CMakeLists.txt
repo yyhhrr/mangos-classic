@@ -60,6 +60,8 @@ target_link_libraries(${EXECUTABLE_NAME}
 )
 
 if(WIN32)
+  add_dependencies(${EXECUTABLE_NAME} provided_libs)
+
   target_link_libraries(${EXECUTABLE_NAME}
     winmm
   )

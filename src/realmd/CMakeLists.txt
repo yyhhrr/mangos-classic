@@ -49,6 +49,8 @@ target_link_libraries(${EXECUTABLE_NAME}
 )
 
 if(WIN32)
+  add_dependencies(${EXECUTABLE_NAME} provided_libs)
+
   if(MSVC)
     target_link_libraries(${EXECUTABLE_NAME}
       dbghelp
