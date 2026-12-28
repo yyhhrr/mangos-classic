@@ -114,7 +114,7 @@ struct boss_ragnarosAI : public CombatAI
 
         m_bHasSubmergedOnce = false;
 
-        m_creature->SetImmobilizedState(true);
+        SetAIImmobilizedState(true);
         m_creature->SetIgnoreRangedTargets(true);
 
         m_creature->HandleEmote(EMOTE_STATE_STAND);
@@ -152,8 +152,9 @@ struct boss_ragnarosAI : public CombatAI
         DespawnGuids(m_spawns);
     }
 
-    void JustDied(Unit* /*killer*/) override
+    void JustDied(Unit* killer) override
     {
+        CombatAI::JustDied(killer);
         ClearSummons();
         if (m_instance)
             m_instance->SetData(TYPE_RAGNAROS, DONE);

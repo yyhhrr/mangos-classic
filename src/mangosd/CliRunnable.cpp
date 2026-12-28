@@ -178,6 +178,8 @@ static bool ReadPipeLine(HANDLE input, char* buffer, DWORD capacity)
 }
 #endif
 
+static char const Welcome[] = "Type help for the commands, help config to change a setting.";
+
 /// %Thread start
 void CliRunnable::run()
 {
@@ -190,7 +192,10 @@ void CliRunnable::run()
 
     // Master closes it. Otherwise (not a terminal, an old Windows), lines are read as they come, below
     if (OpenConsole())
+    {
+        sLog.outConsole(Welcome);
         return;
+    }
 
 #ifndef _WIN32
     // Nobody can type in /dev/null (a daemon, systemd, docker), nor in a closed input: their end is not that of the server,
@@ -208,6 +213,8 @@ void CliRunnable::run()
     HANDLE const input = GetStdHandle(STD_INPUT_HANDLE);
     bool const isPipe = GetFileType(input) == FILE_TYPE_PIPE;
 #endif
+
+    printf("%s\n", Welcome);
 
     // print this here the first time
     // later it will be printed after command queue updates

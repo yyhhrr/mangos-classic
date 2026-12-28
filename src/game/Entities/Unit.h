@@ -2323,7 +2323,7 @@ class Unit : public WorldObject
         void SendPetActionFeedback(uint8 msg) const;
         void SendPetTalk(uint32 pettalk) const;
         void SendPetAIReaction() const;
-        void SendPetDismiss(uint32 soundId) const;
+        void SendPetDismiss(uint32 modelId) const;
         ///----------End of Pet responses methods----------
 
         bool IsSpeedChangePending(ForcedSpeedChange const& change) const;

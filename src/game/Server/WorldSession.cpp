@@ -118,6 +118,13 @@ WorldSession::~WorldSession()
 
         m_socket->FinalizeSession();
     }
+
+    // the same for a reconnecting socket that was accepted but not taken over yet
+    if (m_requestSocket)
+    {
+        m_requestSocket->Close();
+        m_requestSocket->FinalizeSession();
+    }
 }
 
 void WorldSession::SetOffline()
@@ -457,7 +464,6 @@ bool WorldSession::Update(uint32 diff)
         {
             if (m_requestSocket)
             {
-                std::lock_guard<std::mutex> guard(m_recvQueueLock);
                 if (!IsOffline())
                     SetOffline();
 
@@ -780,6 +786,7 @@ void WorldSession::LogoutPlayer()
         if (m_socket)
         {
             m_socket->Close();
+            m_socket->FinalizeSession();
             m_socket = nullptr;
         }
         m_kickSession = false;
