@@ -96,7 +96,6 @@ struct CreatureInfo
     uint32  DisplayId[MAX_CREATURE_MODEL];
     uint32  DisplayIdProbability[MAX_CREATURE_MODEL];
     uint32  Faction;
-    float   Scale;
     uint32  Family;                                         // enum CreatureFamily values (optional)
     uint32  CreatureType;                                   // enum CreatureType values
     uint32  InhabitType;
@@ -607,7 +606,7 @@ class Creature : public Unit
         bool Create(uint32 dbGuid, uint32 guidlow, CreatureCreatePos& cPos, CreatureInfo const* cinfo, const CreatureData* data = nullptr, GameEventCreatureData const* eventData = nullptr);
         bool LoadCreatureAddon(bool reload);
 
-        float GetNativeScale() const override;
+        float GetModelScale(uint32 displayId) const override;
 
         // SelectLevel set creature bases stats for given level or for default levels stored in db
         void SelectLevel(uint32 forcedLevel = USE_DEFAULT_DATABASE_LEVEL);

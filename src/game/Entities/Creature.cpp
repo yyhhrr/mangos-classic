@@ -347,8 +347,6 @@ bool Creature::InitEntry(uint32 Entry, CreatureData const* data /*=nullptr*/, Ga
     SetEntry(Entry);                                        // normal entry always
     m_creatureInfo = cinfo;                                 // map mode related always
 
-    SetObjectScale(cinfo->Scale);
-
     // equal to player Race field, but creature does not have race
     SetByteValue(UNIT_FIELD_BYTES_0, UNIT_BYTES_0_OFFSET_RACE, 0);
 
@@ -1319,6 +1317,9 @@ void Creature::SelectLevel(uint32 forcedLevel /*= USE_DEFAULT_DATABASE_LEVEL*/)
         level = minlevel == maxlevel ? minlevel : urand(minlevel, maxlevel);
 
     SetLevel(level);
+
+    // the size of beasts depends on their level
+    UpdateObjectScale();
 
     //////////////////////////////////////////////////////////////////////////
     // Calculate level dependent stats
@@ -2452,9 +2453,14 @@ bool Creature::LoadCreatureAddon(bool reload)
     return true;
 }
 
-float Creature::GetNativeScale() const
+float Creature::GetModelScale(uint32 displayId) const
 {
-    return GetCreatureInfo()->Scale;
+    // Only the original model can have a local size. Tamed pets and disguises use DBC rules.
+    if (!IsPet() && displayId == GetNativeDisplayId())
+        if (float scale = sObjectMgr.GetCreatureScaleOverride(GetCreatureInfo()->Entry, displayId))
+            return scale;
+
+    return GetCreatureModelScale(displayId, GetCreatureInfo()->Family, GetLevel());
 }
 
 /// Sends a message to LocalDefense and WorldDefense channels for players of the other team

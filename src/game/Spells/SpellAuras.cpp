@@ -1742,7 +1742,7 @@ void Aura::HandleAuraModShapeshift(bool apply, bool Real)
             PowerType = POWER_ENERGY;
             break;
         case FORM_TRAVEL:
-            displayId = 632;
+            displayId = 918;
             break;
         case FORM_AQUA:
             displayId = 2428;
@@ -1766,7 +1766,11 @@ void Aura::HandleAuraModShapeshift(bool apply, bool Real)
             PowerType = POWER_RAGE;
             break;
         case FORM_CREATUREBEAR:
-            displayId = 902;
+            // creatures have no race, their model tells it
+            if (GetCreatureModelRace(target->GetNativeDisplayId()) == RACE_TAUREN)
+                displayId = 2289;
+            else
+                displayId = 2281;
             break;
         case FORM_GHOSTWOLF:
             displayId = 4613;
@@ -2023,9 +2027,6 @@ void Aura::HandleAuraTransform(bool apply, bool /*Real*/)
                 skipDisplayUpdate = ((Creature*)target)->IsTotem();
                 ((Creature*)target)->LoadEquipment(cInfo->EquipmentTemplateId, false);
             }
-
-            if (cInfo && cInfo->Scale != 1.f)
-                target->SetObjectScale(cInfo->Scale * target->GetObjectScaleMod());
         }
 
         if (!skipDisplayUpdate)
@@ -2190,9 +2191,9 @@ void Aura::HandleAuraTrackStealthed(bool apply, bool /*Real*/)
     GetTarget()->ApplyModByteFlag(PLAYER_FIELD_BYTES, 0, PLAYER_FIELD_BYTE_TRACK_STEALTHED, apply);
 }
 
-void Aura::HandleAuraModScale(bool apply, bool /*Real*/)
+void Aura::HandleAuraModScale(bool /*apply*/, bool /*Real*/)
 {
-    GetTarget()->ApplyPercentModFloatValue(OBJECT_FIELD_SCALE_X, float(m_modifier.m_amount), apply);
+    GetTarget()->UpdateObjectScale();
     GetTarget()->UpdateModelData();
 }
 
