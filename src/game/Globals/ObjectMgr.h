@@ -1216,6 +1216,11 @@ class ObjectMgr
         CreatureClassLvlStats const* GetCreatureClassLvlStats(uint32 level, uint32 unitClass) const;
 
         CreatureImmunityVector const* GetCreatureImmunitySet(uint32 entry, uint32 setId) const;
+        float GetCreatureScaleOverride(uint32 entry, uint32 displayId) const
+        {
+            auto const it = m_creatureScaleOverrides.find({entry, displayId});
+            return it == m_creatureScaleOverrides.end() ? 0.0f : it->second;
+        }
 
         CreatureSpellList* GetCreatureSpellList(uint32 Id) const; // only for starttime checks - else use Map
         std::shared_ptr<CreatureSpellListContainer> GetCreatureSpellListContainer() { return m_spellListContainer; }
@@ -1393,6 +1398,7 @@ class ObjectMgr
         BroadcastTextMap m_broadcastTextMap;
 
         CreatureImmunityContainer m_creatureImmunities;
+        std::map<std::pair<uint32, uint32>, float> m_creatureScaleOverrides;
 
         std::shared_ptr<CreatureSpellListContainer> m_spellListContainer;
         std::shared_ptr<PetAutocastSpellMap> m_petAutocastContainer;

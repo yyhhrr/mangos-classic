@@ -1217,6 +1217,14 @@ LOCK TABLES `creature_questrelation` WRITE;
 /*!40000 ALTER TABLE `creature_questrelation` ENABLE KEYS */;
 UNLOCK TABLES;
 
+DROP TABLE IF EXISTS creature_scale_override;
+CREATE TABLE `creature_scale_override` (
+  Entry MEDIUMINT UNSIGNED NOT NULL,
+  DisplayId INT UNSIGNED NOT NULL,
+  Scale FLOAT NOT NULL,
+  PRIMARY KEY (Entry, DisplayId)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
 --
 -- Table structure for table `creature_template`
 --

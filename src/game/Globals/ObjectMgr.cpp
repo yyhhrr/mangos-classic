@@ -564,6 +564,25 @@ void ObjectMgr::LoadCreatureTemplates()
             const_cast<CreatureInfo*>(cInfo)->TypeFlags = GetTypeFlagsFromStaticFlags(CreatureTypeFlags(cInfo->TypeFlags), cInfo->StaticFlags, cInfo->StaticFlags2, cInfo->StaticFlags3, cInfo->StaticFlags4);
     }
 
+    m_creatureScaleOverrides.clear();
+    if (auto sizes = WorldDatabase.Query("SELECT Entry, DisplayId, Scale FROM creature_scale_override"))
+    {
+        do
+        {
+            Field* fields = sizes->Fetch();
+            uint32 const entry = fields[0].GetUInt32();
+            uint32 const displayId = fields[1].GetUInt32();
+            float const scale = fields[2].GetFloat();
+            if (!GetCreatureTemplate(entry) || !displayId || !sCreatureDisplayInfoStore.LookupEntry(displayId) || !(scale >= 0.1f && scale <= 100.0f))
+            {
+                sLog.outErrorDb("Invalid creature_scale_override for entry %u, display %u, scale %f", entry, displayId, scale);
+                continue;
+            }
+            m_creatureScaleOverrides[{entry, displayId}] = scale;
+        }
+        while (sizes->NextRow());
+    }
+    sLog.outString(">> Loaded %u creature scale overrides", uint32(m_creatureScaleOverrides.size()));
     sLog.outString(">> Loaded %u creature definitions", sCreatureStorage.GetRecordCount());
     sLog.outString();
 }
